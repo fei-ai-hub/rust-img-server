@@ -1,0 +1,10 @@
+.git
+.github
+.dsh
+docs
+uploads
+target/debug
+target/release/build
+target/release/deps
+target/release/incremental
+target/release/.fingerprint

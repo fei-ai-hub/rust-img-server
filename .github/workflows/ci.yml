@@ -86,8 +86,12 @@ jobs:
           uri=$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["uri"])')
           [ -n "$uri" ] || { echo "upload returned no uri: $response"; exit 1; }
 
-          code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:3000$uri")
+          code=$(curl -s -D /tmp/img-headers -o /dev/null -w '%{http_code}' "http://127.0.0.1:3000$uri")
           [ "$code" = "200" ] || { echo "expected 200 reading $uri, got $code"; exit 1; }
+          grep -qi '^content-type: image/png' /tmp/img-headers \
+            || { echo "missing image/png content-type for $uri"; cat /tmp/img-headers; exit 1; }
+          grep -qi '^x-content-type-options: nosniff' /tmp/img-headers \
+            || { echo "missing nosniff header for $uri"; cat /tmp/img-headers; exit 1; }
 
           # 不支持的图片类型必须 400，而不是 panic
           code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/upload \

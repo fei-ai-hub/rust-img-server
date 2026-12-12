@@ -9,8 +9,9 @@ push 到任意分支会自动跑格式检查、clippy、单元测试和二进制
 
 - `UPLOAD_TOKEN`：上传接口鉴权 token。服务启动时必须提供，否则启动失败。
   客户端调用 `POST /upload` 时需携带请求头 `Authorization: Bearer <token>`；
-  token 缺失或不正确时返回 `401 Unauthorized`。
-- 读取接口 `GET /uploads/*path` 无需鉴权，可直接访问。
+  token 缺失或不正确时返回 `401 Unauthorized`。token 必须是可打印 ASCII，否则启动失败。
+- 读取接口 `GET /uploads/*path` 无需鉴权，可直接访问；响应按扩展名返回
+  `Content-Type`（png/webp/jpg/jpeg/gif），并带 `X-Content-Type-Options: nosniff`。
 
 
 ## 上传限制
@@ -18,7 +19,13 @@ push 到任意分支会自动跑格式检查、clippy、单元测试和二进制
 - 请求 JSON body ≤ **10 MiB**（含 base64 编码开销）
 - 解码后的图片 ≤ **7 MiB**
 - 同时处理的上传请求 ≤ **8** 个；超过时最多排队 2 秒，仍无空闲返回 `429 Too Many Requests`（带 `Retry-After: 1`）
+- 上传 body 读取超过 **30 秒**返回 `408 Request Timeout`
 - 超限返回 `413 Payload Too Large`，不会落盘
+
+## 生产部署
+
+- `UPLOAD_TOKEN` 通过 `Authorization` 头传输，公网部署应放在 TLS 反向代理后，不要把 3000 端口直接暴露到公网。
+- 服务只限制上传大小/并发；per-IP 速率限制、磁盘配额和请求总超时建议在反向代理层配置。
 
 
 ## docker 部署

@@ -15,6 +15,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
@@ -35,10 +36,20 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn validate_token(raw: Option<String>) -> Result<TokenConfig, &'static str> {
     match raw {
-        Some(token) if !token.trim().is_empty() => {
-            Ok(TokenConfig(Arc::new(token.trim().to_string())))
+        Some(token) => {
+            let token = token.trim();
+            if token.is_empty() {
+                return Err("UPLOAD_TOKEN environment variable is not set or empty");
+            }
+            if !token
+                .bytes()
+                .all(|byte| byte.is_ascii() && !byte.is_ascii_control())
+            {
+                return Err("UPLOAD_TOKEN must contain only printable ASCII characters");
+            }
+            Ok(TokenConfig(Arc::new(token.to_string())))
         }
-        _ => Err("UPLOAD_TOKEN environment variable is not set or empty"),
+        None => Err("UPLOAD_TOKEN environment variable is not set or empty"),
     }
 }
 
@@ -57,6 +68,14 @@ impl IntoResponse for Unauthorized {
         headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         (StatusCode::UNAUTHORIZED, headers, ()).into_response()
     }
+}
+
+fn parse_bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    Some(token.trim_start_matches(' '))
 }
 
 struct UploadAuth;
@@ -80,7 +99,7 @@ where
             .headers()
             .and_then(|headers| headers.get(header::AUTHORIZATION))
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
+            .and_then(parse_bearer_token)
             .ok_or(Unauthorized)?;
 
         if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
@@ -91,23 +110,107 @@ where
     }
 }
 
-async fn serve_image(Path(path): Path<String>) -> Result<Response<Body>, String> {
-    if path.find("..").is_some() {
-        return Ok(hyper::Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::from("Not Found"))
-            .unwrap());
+fn content_type_for(path: &str) -> &'static str {
+    let extension = std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        _ => "application/octet-stream",
+    }
+}
+
+fn not_found() -> Response<Body> {
+    let mut response = Response::new(Body::from("Not Found"));
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+async fn serve_image(Path(path): Path<String>) -> Response<Body> {
+    // 保持原有语义：任何包含 ".." 的路径都拒绝。
+    if path.contains("..") {
+        return not_found();
     }
 
-    let path = format!("uploads{}", path);
-    if let Ok(data) = fs::read(&path).await {
-        Ok(hyper::Response::new(Body::from(data)))
-    } else {
-        Ok(hyper::Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::from("Not Found"))
-            .unwrap())
+    // 按路径组件再检查一次，避免 Windows 根路径/盘符覆盖 uploads 前缀。
+    let relative = path.trim_start_matches('/');
+    let relative_path = std::path::Path::new(relative);
+    if relative_path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return not_found();
     }
+
+    let full_path = std::path::Path::new("uploads").join(relative_path);
+    let metadata = match fs::metadata(&full_path).await {
+        Ok(metadata) => metadata,
+        Err(_) => return not_found(),
+    };
+    if !metadata.is_file() {
+        return not_found();
+    }
+    let mut file = match fs::File::open(&full_path).await {
+        Ok(file) => file,
+        Err(_) => return not_found(),
+    };
+
+    let (mut sender, body) = Body::channel();
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; FILE_STREAM_CHUNK_BYTES];
+        loop {
+            match file.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    if sender
+                        .send_data(Bytes::copy_from_slice(&buffer[..read]))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    sender.abort();
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut response = Response::new(body);
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(metadata.len()));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type_for(relative)),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    response
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -128,6 +231,10 @@ const MAX_IMAGE_BYTES: usize = 7 * 1024 * 1024;
 const MAX_CONCURRENT_UPLOADS: usize = 8;
 /// 拿不到上传许可时的最长排队时间，超时返回 429。
 const UPLOAD_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 读取上传 body 的最长时间，避免慢速连接长期占用上传许可。
+const MAX_UPLOAD_READ_TIME: Duration = Duration::from_secs(30);
+/// 流式返回文件时每次读取的块大小。
+const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct UploadLimiter {
@@ -224,7 +331,22 @@ impl FromRequest<Body> for UploadBody {
     }
 }
 
-async fn read_limited(mut body: Body, max: usize) -> Result<Vec<u8>, StatusCode> {
+async fn read_limited(body: Body, max: usize) -> Result<Vec<u8>, StatusCode> {
+    read_limited_with_timeout(body, max, MAX_UPLOAD_READ_TIME).await
+}
+
+async fn read_limited_with_timeout(
+    body: Body,
+    max: usize,
+    limit: Duration,
+) -> Result<Vec<u8>, StatusCode> {
+    match timeout(limit, read_limited_inner(body, max)).await {
+        Ok(result) => result,
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+    }
+}
+
+async fn read_limited_inner(mut body: Body, max: usize) -> Result<Vec<u8>, StatusCode> {
     let mut data = Vec::new();
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -249,34 +371,37 @@ async fn upload(
     _permit: UploadPermit,
     UploadBody(body): UploadBody,
 ) -> Result<Json<UploadResp>, StatusCode> {
-    let data: UploadReq = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let base64_img = data.base64_img;
+    let payload: UploadReq = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    // 解析出 JSON 后不再需要原始 body，尽早释放以降低并发上传的内存峰值。
+    drop(body);
+
+    let base64_img = payload.base64_img;
     let suffix = get_img_type(&base64_img).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let (_, payload) = base64_img.split_once(',').ok_or(StatusCode::BAD_REQUEST)?;
-    let data = decode_image(payload, MAX_IMAGE_BYTES)?;
-    let fmt = "%Y-%m-%d";
-    let mut now = Local::now().format(fmt).to_string();
-    if is_linux() {
-        now = now.replace("-", "/");
-    } else {
-        now = now.replace("-", "\\");
-    }
+    let (_, encoded) = base64_img.split_once(',').ok_or(StatusCode::BAD_REQUEST)?;
+    let image = decode_image(encoded, MAX_IMAGE_BYTES)?;
+
+    // 统一使用 "/"，Linux/Windows/macOS 的路径解析都接受；URI 也直接复用。
+    let now = Local::now()
+        .format("%Y-%m-%d")
+        .to_string()
+        .replace('-', "/");
     let base_path = std::path::Path::new("uploads").join(&now);
-    fs::create_dir_all(&base_path)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    fs::create_dir_all(&base_path).await.map_err(|error| {
+        eprintln!(
+            "failed to create upload directory {}: {}",
+            base_path.display(),
+            error
+        );
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let file_name = format!("{}.{}", Uuid::new_v4(), suffix);
-    fs::write(&base_path.join(&file_name), data)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let file_path = base_path.join(&file_name);
+    fs::write(&file_path, image).await.map_err(|error| {
+        eprintln!("failed to write {}: {}", file_path.display(), error);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
-    let mut uri = String::from("/uploads");
-    let path_spilt = "/";
-    uri.push_str(path_spilt);
-    uri.push_str(&now.replace("\\", "/"));
-    uri.push_str(path_spilt);
-    uri.push_str(&file_name);
-
+    let uri = format!("/uploads/{}/{}", now, file_name);
     Ok(Json(UploadResp { uri }))
 }
 
@@ -295,16 +420,6 @@ fn get_img_type(base64_img: &str) -> Result<String, String> {
     } else {
         Err(format!("Unsupported image type: {}", suffix))
     }
-}
-
-#[cfg(target_os = "windows")]
-fn is_linux() -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn is_linux() -> bool {
-    true
 }
 
 #[tokio::main]
@@ -389,6 +504,17 @@ mod tests {
         assert!(validate_token(Some("   ".to_string())).is_err());
     }
 
+    #[test]
+    fn validate_token_rejects_non_ascii() {
+        assert!(validate_token(Some("密码".to_string())).is_err());
+    }
+
+    #[test]
+    fn validate_token_rejects_control_characters() {
+        assert!(validate_token(Some("sec\nret".to_string())).is_err());
+        assert!(validate_token(Some("sec\tret".to_string())).is_err());
+    }
+
     fn request_with_auth(value: Option<&str>) -> RequestParts<Body> {
         let mut builder = Request::builder().method("POST").uri("/upload");
         if let Some(v) = value {
@@ -434,6 +560,18 @@ mod tests {
     async fn extractor_rejects_empty_token() {
         let mut parts = request_with_auth(Some("Bearer "));
         assert!(UploadAuth::from_request(&mut parts).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn extractor_accepts_lowercase_bearer_scheme() {
+        let mut parts = request_with_auth(Some("bearer secret"));
+        assert!(UploadAuth::from_request(&mut parts).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn extractor_accepts_multiple_spaces_after_scheme() {
+        let mut parts = request_with_auth(Some("Bearer   secret"));
+        assert!(UploadAuth::from_request(&mut parts).await.is_ok());
     }
 
     fn app_with_token(token: &str) -> Router {
@@ -503,12 +641,57 @@ mod tests {
     async fn uploads_route_stays_public_without_token() {
         let request = Request::builder()
             .method("GET")
-            .uri("/uploads/nope.png")
+            .uri(format!("/uploads/missing-{}.png", Uuid::new_v4()))
             .body(Body::empty())
             .unwrap();
 
         let response = app_with_token("secret").oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn uploads_route_rejects_encoded_traversal() {
+        let request = Request::builder()
+            .method("GET")
+            .uri("/uploads/%2e%2e/Cargo.toml")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn serve_image_streams_file_with_content_type() {
+        fs::create_dir_all("uploads").await.unwrap();
+        let file_name = format!("test-{}.png", Uuid::new_v4());
+        let file_path = std::path::Path::new("uploads").join(&file_name);
+        fs::write(&file_path, b"png-bytes").await.unwrap();
+
+        let request = Request::builder()
+            .method("GET")
+            .uri(format!("/uploads/{}", file_name))
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH).unwrap(), "9");
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], b"png-bytes");
+
+        let _ = fs::remove_file(&file_path).await;
     }
 
     #[test]
@@ -528,6 +711,17 @@ mod tests {
     fn get_img_type_rejects_malformed_data_url() {
         assert!(get_img_type("not-a-data-url").is_err());
         assert!(get_img_type("data:image;base64,AAAA").is_err());
+    }
+
+    #[test]
+    fn content_type_for_maps_supported_extensions() {
+        assert_eq!(content_type_for("a.png"), "image/png");
+        assert_eq!(content_type_for("a.webp"), "image/webp");
+        assert_eq!(content_type_for("a.jpg"), "image/jpeg");
+        assert_eq!(content_type_for("a.jpeg"), "image/jpeg");
+        assert_eq!(content_type_for("a.gif"), "image/gif");
+        assert_eq!(content_type_for("a.PNG"), "image/png");
+        assert_eq!(content_type_for("a.bin"), "application/octet-stream");
     }
 
     fn upload_request(body: &'static str) -> Request<Body> {
@@ -592,6 +786,17 @@ mod tests {
     async fn read_limited_accepts_body_within_limit() {
         let body = Body::from(vec![0u8; 8]);
         assert_eq!(read_limited(body, 16).await.unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn read_limited_times_out_when_body_stalls() {
+        let (_sender, body) = Body::channel();
+        assert_eq!(
+            read_limited_with_timeout(body, 16, std::time::Duration::from_millis(50))
+                .await
+                .unwrap_err(),
+            StatusCode::REQUEST_TIMEOUT
+        );
     }
 
     #[test]
