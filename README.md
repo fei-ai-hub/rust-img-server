@@ -45,7 +45,7 @@ docker run -d --name img-server \
     -e UPLOAD_TOKEN=your-secret-token \
     -v ${PWD}/uploads:/opt/work/uploads \
     -p 3000:3000 \
-    pfxuresources/img-server:v1.1.1
+    pfxuresources/img-server:v1.1.2
 ```
 
 - 不要用 `-u` 覆盖容器用户，否则与 `DockerFile` 的 uid `1000` 不一致，挂载目录会写不进去。
