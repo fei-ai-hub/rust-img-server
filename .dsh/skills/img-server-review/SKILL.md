@@ -38,7 +38,8 @@ description: Review checklist for rust-img-server changes — auth boundary, pat
 
 ## 6. 部署一致性
 
-- 版本号：`Cargo.toml` 应与最近稳定 tag 对齐（由 `cargo-release` 保证）；main 自动发布的 `main` / `sha-*` 不要求 bump 版本号。README 镜像示例由 `cargo-release` 的 `pre-release-replacements` 自动更新。
+- 版本号：`Cargo.toml` 应与最近稳定 tag 对齐（由 `cargo-release` 保证）；main 自动发布的 GHCR `main` 不要求 bump 版本号。README 镜像示例由 `cargo-release` 的 `pre-release-replacements` 自动更新。
+- 发布目标：main push 只推 GHCR `main`（无 `sha-*`）；`v*` tag 才推 Docker Hub + GHCR。GHCR 旧 untagged 版本由 `ghcr-cleanup.yml` 定期清理。
 - 部署以 `DockerFile` 为准：容器内 uid `1000`，README 不再用 `-u` 覆盖；`uploads` 卷需 uid 1000 可写。
 - 新依赖是否会破坏旧工具链（`rust-toolchain.toml` 固定版本）或 CI（ubuntu-22.04）。
 

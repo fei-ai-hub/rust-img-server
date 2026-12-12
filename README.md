@@ -3,7 +3,8 @@
 [![CI](https://github.com/feilewu/rust-img-server/actions/workflows/ci.yml/badge.svg)](https://github.com/feilewu/rust-img-server/actions/workflows/ci.yml)
 
 push 到任意分支会自动跑格式检查、clippy、单元测试和二进制冒烟（amd64 + arm64）。
-`main` 上的相关改动会自动发布 `main` 和 `sha-<短SHA>` 镜像；稳定版发布步骤见 [RELEASING.md](RELEASING.md)。
+`main` 上的相关改动会自动发布 `main` 镜像到 GHCR；稳定版 tag 会同时发布到 Docker Hub 和 GHCR。
+发布步骤见 [RELEASING.md](RELEASING.md)。
 
 
 ## 环境变量
@@ -52,12 +53,13 @@ docker run -d --name img-server \
   - Docker Hub：`pfxuresources/img-server`
   - GHCR：`ghcr.io/feilewu/rust-img-server`
 - 发布通道：
-  - push `main`（源码/构建文件变化）→ `main`、`sha-<短SHA>`
-  - push `v*` tag → `vX.Y.Z`
-  - 两个通道都只产出多架构 manifest，GHCR 镜像名把 `pfxuresources/img-server` 换成 `ghcr.io/feilewu/rust-img-server` 即可。
-- 生产部署请固定 `sha-*` 或 `vX.Y.Z`，不要用会移动的 `main`。
+  - push `main`（源码/构建文件变化）→ 只推 GHCR 的 `main`
+  - push `v*` tag → 同时推 Docker Hub 和 GHCR 的 `vX.Y.Z`
+  - 两个通道都只产出多架构 manifest；Docker Hub 只保留稳定版 tag，不会积累 main 构建。
+- 生产部署请固定 `vX.Y.Z` 或镜像 digest（`repo@sha256:...`），不要用会移动的 `main`；每次发布会在 Actions summary 里输出 GHCR/Docker Hub 的 digest。
 - GHCR 首次推送的 package 默认是 private；如需匿名拉取，在 GitHub Packages 设置里把该 package 改为 public。
-- Actions 页面仍可手动触发 `workflow_dispatch`（无输入，仅 main / v* tag），仅用于按当前 ref 重新发布，不产生版本号。
+- GHCR 旧版本由 `.github/workflows/ghcr-cleanup.yml` 每周清理一次（默认删除 30 天前的 untagged 版本，保留 `main` 和 `v*`）；也可在 Actions 页面手动触发并选择 dry-run。
+- Actions 页面仍可手动触发发布 workflow（无输入，仅 main / v* tag），仅用于按当前 ref 重新发布，不产生版本号。
 - 稳定版发布用 `cargo-release` 一条命令完成，详见 [RELEASING.md](RELEASING.md)。
 
 ### 本地构建镜像

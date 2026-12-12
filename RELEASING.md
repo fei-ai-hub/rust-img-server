@@ -4,20 +4,20 @@
 
 ## 镜像 tag
 
-| 触发 | 推送的 tag | 用途 |
+| 触发 | 推送的 tag | 镜像库 |
 |---|---|---|
-| push 到 `main`（源码/构建文件变化） | `main`、`sha-<短SHA>` | 日常测试、预览、按 SHA 固定部署 |
-| push `v*` tag | `vX.Y.Z` | 稳定版 |
-| Actions 手动触发（无输入，仅 main / v* tag） | 按当前 ref 重新发布 | 失败重跑 |
+| push 到 `main`（源码/构建文件变化） | `main` | 仅 GHCR |
+| push `v*` tag | `vX.Y.Z` | Docker Hub + GHCR |
+| Actions 手动触发（无输入，仅 main / v* tag） | 按当前 ref 重新发布 | 按 ref 决定 |
 
-两个镜像库都会推送：
+镜像库：
 
-- Docker Hub：`pfxuresources/img-server`
-- GHCR：`ghcr.io/feilewu/rust-img-server`
+- Docker Hub：`pfxuresources/img-server`（只放稳定版）
+- GHCR：`ghcr.io/feilewu/rust-img-server`（main + 稳定版）
 
 每次都是 `linux/amd64` + `linux/arm64` 双架构 manifest。
 
-> 生产部署请固定 `sha-<短SHA>` 或 `vX.Y.Z`，不要用会移动的 `main`。
+> 生产部署请固定 `vX.Y.Z` 或镜像 digest（`repo@sha256:...`），不要用会移动的 `main`。每次发布的 digest 会写在 Actions run summary 里。
 
 ## 日常开发
 
@@ -31,9 +31,9 @@ git push origin main
 
 1. 跑 `cargo fmt --check`、clippy、单元测试
 2. 构建 amd64 / arm64 镜像
-3. 推送 `main` 和 `sha-<短SHA>` 到 Docker Hub + GHCR
+3. 只推送 GHCR 的 `main`（不再创建 `sha-*` tag，也不会推 Docker Hub）
 
-不需要改 `Cargo.toml` 版本号，也不需要打 tag。
+不需要改 `Cargo.toml` 版本号，也不需要打 tag。需要固定某次构建时，用 Actions summary 里的 GHCR digest 部署。
 
 ## 稳定版发布
 
@@ -116,21 +116,33 @@ cargo binstall cargo-release
    docker pull ghcr.io/feilewu/rust-img-server:vX.Y.Z
    ```
 
-7. 部署时固定版本或 SHA：
+7. 部署时固定版本或 digest：
 
    ```text
    pfxuresources/img-server:vX.Y.Z
    ghcr.io/feilewu/rust-img-server:vX.Y.Z
-   pfxuresources/img-server:sha-abc1234
+   ghcr.io/feilewu/rust-img-server@sha256:...
    ```
 
 ## 版本号约定
 
 - `Cargo.toml` 的 version 表示**最近一次稳定版**。
-- `main` 日常构建不 bump 版本号；`main` / `sha-*` 镜像里的二进制版本可能仍是上一个稳定版，这是正常的。
+- `main` 日常构建不 bump 版本号；GHCR `main` 镜像里的二进制版本可能仍是上一个稳定版，这是正常的。
 - 稳定版由 `cargo-release` bump，保证 `Cargo.toml`、`Cargo.lock`、tag、README 示例一致。
 - `Cargo.lock` 不要手改；`cargo-release` 和 `cargo test` 会更新。
-- `cargo-release` 会 push `main` 和 tag；release commit 也会触发一次 `main` 构建（`main` + `sha-*`），这是预期行为。
+- `cargo-release` 会 push `main` 和 tag；release commit 也会触发一次 GHCR `main` 构建，这是预期行为。
+
+## 镜像清理
+
+- `.github/workflows/ghcr-cleanup.yml` 每周日 03:00 UTC 清理 GHCR：
+  - 只删除 **30 天前的 untagged** 版本
+  - `main` 和 `v*` 是 tagged 版本，不会被删除
+  - 多架构子镜像由 action 保护，不会出现父 manifest 还在、子镜像被删的情况
+- 可在 Actions 页面手动触发 `Cleanup GHCR`：
+  - `dry_run` 默认 `true`，只打印将要删除的版本
+  - 确认无误后取消勾选再运行
+- 如果 `GITHUB_TOKEN` 权限不足（例如不是 package 的 Admin），配置一个带 `packages:delete` 的 PAT，保存为 `GHCR_CLEANUP_TOKEN`；workflow 会优先使用它。
+- 旧方案在 GHCR/Docker Hub 留下的 `sha-*`、Docker Hub `main` tag 不会被自动删除；需要一次性在 registry 页面手动删除，或单独用 Docker Hub API 清理。
 
 ## 失败处理
 
@@ -143,3 +155,4 @@ cargo binstall cargo-release
 
 - `.github/workflows/ci.yml`：分支 push/PR 的格式、clippy、测试、二进制冒烟
 - `.github/workflows/build-and-push-image-ubuntu.yml`：main/tag 镜像发布
+- `.github/workflows/ghcr-cleanup.yml`：GHCR 旧版本清理

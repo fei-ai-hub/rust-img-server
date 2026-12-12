@@ -74,4 +74,4 @@ curl -s -X POST http://127.0.0.1:3000/upload \
 
 CI（`.github/workflows/ci.yml`）在 push 时会在 amd64、arm64 两个 runner 上跑 1–5，push 后可在 Actions 里确认。
 
-`main` 上涉及源码/构建文件的 push 还会由 `.github/workflows/build-and-push-image-ubuntu.yml` 自动发布 `main` + `sha-<短SHA>` 镜像；稳定版发布步骤见仓库根目录 `RELEASING.md`，或转 `img-server-release` skill。
+`main` 上涉及源码/构建文件的 push 还会由 `.github/workflows/build-and-push-image-ubuntu.yml` 自动发布 GHCR 的 `main` 镜像（不推 Docker Hub，也不创建 `sha-*`）；稳定版 tag 同时推 Docker Hub + GHCR。发布步骤见仓库根目录 `RELEASING.md`，或转 `img-server-release` skill。
