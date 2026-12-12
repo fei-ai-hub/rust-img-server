@@ -12,9 +12,12 @@ description: Release rust-img-server — tag-driven GitHub Actions build and Doc
   1. `build-push-amd64`：ubuntu-22.04 上 `cargo build --release`，构建并推送 **`<tag>-amd64`**；
   2. `build-push-arm64`：ubuntu-22.04-arm 上原生构建，推送 **`<tag>-arm64`**；
   3. `manifest`：用 `docker buildx imagetools create` 把两个 tag 合成多架构 **`<tag>`**。
-- 依赖 secrets：`DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`。
+- 每次构建同时推送两个镜像库：
+  - Docker Hub：`pfxuresources/img-server`
+  - GHCR：`ghcr.io/feilewu/rust-img-server`
+- 依赖 secrets：`DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`；GHCR 使用自动注入的 `GITHUB_TOKEN`，workflow 已声明 `permissions: packages: write`。
 - 镜像 tag 取自 git tag 名（手动触发时取分支名），**不读** `Cargo.toml` 的 version。
-- README 里的镜像示例指向 `v1.1.0`（单架构）；下一次发版后应改成新的多架构 tag。
+- README 里的镜像示例指向 `v1.1.0`（单架构）；下一次发版后应改成新的多架构 tag，并同步 GHCR 示例。
 
 ## 发布步骤
 
@@ -33,6 +36,9 @@ git push origin v1.2.0
 ```bash
 docker pull pfxuresources/img-server:v1.2.0
 docker buildx imagetools inspect pfxuresources/img-server:v1.2.0
+
+docker pull ghcr.io/feilewu/rust-img-server:v1.2.0
+docker buildx imagetools inspect ghcr.io/feilewu/rust-img-server:v1.2.0
 ```
 
 ## 本地构建镜像
@@ -53,6 +59,8 @@ docker run -d --name img-server \
 
 - 部署以 `DockerFile` 为准：容器内 `user 1000`，README 示例不再用 `-u` 覆盖；挂载前需 `chown -R 1000:1000 uploads`。
 - 镜像 tag 与 git tag 同名，README 示例已同步为 `v1.1.0`；`Cargo.toml` 版本也保持一致。
+- GHCR package 首次推送默认是 private；需要匿名拉取时，在 GitHub Packages 设置里把 package 改为 public。
+- 如果 GHCR 推送返回 403，先检查 workflow 的 `permissions: packages: write` 是否被仓库/组织的 Actions 权限策略覆盖。
 - `v1.1.0` 及更早镜像是单架构 amd64；ARM 上拉旧 tag 需 `--platform linux/amd64` 或按 README 本地构建。
 - arm64 job 依赖公共仓库的 `ubuntu-22.04-arm` runner（免费）；私有仓库/组织需要 larger runner。
 - 旧 tag 命名（`centos7_v0.1.0`、`ubuntu_v1.0.0`）来自已 `.disabled` 的 workflow，不要再用。

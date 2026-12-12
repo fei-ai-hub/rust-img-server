@@ -47,8 +47,12 @@ docker run -d --name img-server \
 ```
 
 - 不要用 `-u` 覆盖容器用户，否则与 `DockerFile` 的 uid `1000` 不一致，挂载目录会写不进去。
-- 镜像 tag 与 git tag 同名，由 CI（`.github/workflows/build-and-push-image-ubuntu.yml`）在推送 tag 时构建并推送到 `pfxuresources/img-server`。
-- CI 也可在 Actions 页面手动触发（workflow_dispatch）；从 `main` 触发会产出 `main` 及 `main-amd64` / `main-arm64`。
+- 镜像 tag 与 git tag 同名，由 CI（`.github/workflows/build-and-push-image-ubuntu.yml`）在推送 tag 时构建并同时推送到：
+  - Docker Hub：`pfxuresources/img-server`
+  - GHCR：`ghcr.io/feilewu/rust-img-server`
+- 下一次推送 tag（例如 `v1.2.0`）后，GHCR 上会有同名镜像；把上面的镜像名替换为 `ghcr.io/feilewu/rust-img-server:<tag>` 即可从 GHCR 拉取。
+- GHCR 首次推送的 package 默认是 private；如需匿名拉取，在 GitHub Packages 设置里把该 package 改为 public。
+- CI 也可在 Actions 页面手动触发（workflow_dispatch）；从 `main` 触发会产出 `main` 及 `main-amd64` / `main-arm64`，并同时推送到两个镜像库。
 
 ### 本地构建镜像
 
