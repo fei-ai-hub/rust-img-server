@@ -1,9 +1,19 @@
-name: Build multi-arch image
+name: Build and publish image
 
 on:
   push:
+    branches:
+      - main
     tags:
-      - '*'
+      - 'v*'
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'DockerFile'
+      - '.dockerignore'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/build-and-push-image-ubuntu.yml'
   workflow_dispatch:
 
 permissions:
@@ -16,11 +26,75 @@ env:
   GHCR_IMAGE: ghcr.io/${{ github.repository }}
 
 concurrency:
-  group: ${{ github.repository }}-${{ github.head_ref || github.sha }}-${{ github.workflow }}
-  cancel-in-progress: true
+  group: image-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
+  test:
+    name: Test before publish
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal
+          . "$HOME/.cargo/env"
+          rustup component add clippy rustfmt
+
+      - name: Check formatting
+        run: |
+          . "$HOME/.cargo/env"
+          cargo fmt --check
+
+      - name: Clippy
+        run: |
+          . "$HOME/.cargo/env"
+          cargo clippy --bin img-server -- -D warnings
+
+      - name: Unit tests
+        run: |
+          . "$HOME/.cargo/env"
+          cargo test --bin img-server
+
+  meta:
+    name: Resolve image tags
+    runs-on: ubuntu-22.04
+    outputs:
+      primary_tag: ${{ steps.meta.outputs.primary_tag }}
+      sha_tag: ${{ steps.meta.outputs.sha_tag }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+    steps:
+      - name: Compute tags
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            case "$REF_NAME" in
+              v*) ;;
+              *) echo "Only v* tags can publish images (got $REF_NAME)" >&2; exit 1 ;;
+            esac
+            primary="$REF_NAME"
+            is_release=true
+          else
+            if [ "$REF_NAME" != "main" ]; then
+              echo "Only main or v* tags can publish images (got $REF_NAME)" >&2
+              exit 1
+            fi
+            primary="main"
+            is_release=false
+          fi
+          echo "primary_tag=$primary" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "is_release=$is_release" >> "$GITHUB_OUTPUT"
+
   build-push-amd64:
+    needs: [test, meta]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -53,6 +127,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Prepare image tags
+        id: tags
+        env:
+          PRIMARY_TAG: ${{ needs.meta.outputs.primary_tag }}
+          SHA_TAG: ${{ needs.meta.outputs.sha_tag }}
+          IS_RELEASE: ${{ needs.meta.outputs.is_release }}
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "${DOCKERHUB_IMAGE}:${PRIMARY_TAG}-amd64"
+            echo "${GHCR_IMAGE}:${PRIMARY_TAG}-amd64"
+            if [ "$IS_RELEASE" != "true" ]; then
+              echo "${DOCKERHUB_IMAGE}:${SHA_TAG}-amd64"
+              echo "${GHCR_IMAGE}:${SHA_TAG}-amd64"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and push (linux/amd64)
         uses: docker/build-push-action@v6
         with:
@@ -60,11 +152,10 @@ jobs:
           file: DockerFile
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ env.DOCKERHUB_IMAGE }}:${{ github.ref_name }}-amd64
-            ${{ env.GHCR_IMAGE }}:${{ github.ref_name }}-amd64
+          tags: ${{ steps.tags.outputs.tags }}
 
   build-push-arm64:
+    needs: [test, meta]
     runs-on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -97,6 +188,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Prepare image tags
+        id: tags
+        env:
+          PRIMARY_TAG: ${{ needs.meta.outputs.primary_tag }}
+          SHA_TAG: ${{ needs.meta.outputs.sha_tag }}
+          IS_RELEASE: ${{ needs.meta.outputs.is_release }}
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "${DOCKERHUB_IMAGE}:${PRIMARY_TAG}-arm64"
+            echo "${GHCR_IMAGE}:${PRIMARY_TAG}-arm64"
+            if [ "$IS_RELEASE" != "true" ]; then
+              echo "${DOCKERHUB_IMAGE}:${SHA_TAG}-arm64"
+              echo "${GHCR_IMAGE}:${SHA_TAG}-arm64"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and push (linux/arm64)
         uses: docker/build-push-action@v6
         with:
@@ -104,12 +213,10 @@ jobs:
           file: DockerFile
           platforms: linux/arm64
           push: true
-          tags: |
-            ${{ env.DOCKERHUB_IMAGE }}:${{ github.ref_name }}-arm64
-            ${{ env.GHCR_IMAGE }}:${{ github.ref_name }}-arm64
+          tags: ${{ steps.tags.outputs.tags }}
 
   manifest:
-    needs: [build-push-amd64, build-push-arm64]
+    needs: [meta, build-push-amd64, build-push-arm64]
     runs-on: ubuntu-22.04
     steps:
       - name: Set up Docker Buildx
@@ -130,20 +237,38 @@ jobs:
 
       - name: Create multi-arch manifests
         env:
-          TAG: ${{ github.ref_name }}
+          PRIMARY_TAG: ${{ needs.meta.outputs.primary_tag }}
+          SHA_TAG: ${{ needs.meta.outputs.sha_tag }}
+          IS_RELEASE: ${{ needs.meta.outputs.is_release }}
         run: |
-          docker buildx imagetools create \
-            -t "${DOCKERHUB_IMAGE}:${TAG}" \
-            "${DOCKERHUB_IMAGE}:${TAG}-amd64" \
-            "${DOCKERHUB_IMAGE}:${TAG}-arm64"
-          docker buildx imagetools create \
-            -t "${GHCR_IMAGE}:${TAG}" \
-            "${GHCR_IMAGE}:${TAG}-amd64" \
-            "${GHCR_IMAGE}:${TAG}-arm64"
+          set -euo pipefail
+          tags=("$PRIMARY_TAG")
+          if [ "$IS_RELEASE" != "true" ]; then
+            tags+=("$SHA_TAG")
+          fi
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create \
+              -t "${DOCKERHUB_IMAGE}:${tag}" \
+              "${DOCKERHUB_IMAGE}:${tag}-amd64" \
+              "${DOCKERHUB_IMAGE}:${tag}-arm64"
+            docker buildx imagetools create \
+              -t "${GHCR_IMAGE}:${tag}" \
+              "${GHCR_IMAGE}:${tag}-amd64" \
+              "${GHCR_IMAGE}:${tag}-arm64"
+          done
 
       - name: Inspect manifests
         env:
-          TAG: ${{ github.ref_name }}
+          PRIMARY_TAG: ${{ needs.meta.outputs.primary_tag }}
+          SHA_TAG: ${{ needs.meta.outputs.sha_tag }}
+          IS_RELEASE: ${{ needs.meta.outputs.is_release }}
         run: |
-          docker buildx imagetools inspect "${DOCKERHUB_IMAGE}:${TAG}"
-          docker buildx imagetools inspect "${GHCR_IMAGE}:${TAG}"
+          set -euo pipefail
+          tags=("$PRIMARY_TAG")
+          if [ "$IS_RELEASE" != "true" ]; then
+            tags+=("$SHA_TAG")
+          fi
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools inspect "${DOCKERHUB_IMAGE}:${tag}"
+            docker buildx imagetools inspect "${GHCR_IMAGE}:${tag}"
+          done

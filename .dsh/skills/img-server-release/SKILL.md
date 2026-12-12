@@ -1,45 +1,99 @@
 ---
 name: img-server-release
-description: Release rust-img-server — tag-driven GitHub Actions build and Docker Hub push, plus local image build/run and version-consistency checks.
+description: Release rust-img-server — main auto-publish to Docker Hub/GHCR, stable releases via cargo-release, and local image build/run checks.
 ---
 
 # rust-img-server 发布
 
 ## 发布机制
 
-- 触发：推送任意 tag（workflow 里是 `tags: '*'`），例如 `git push origin v1.2.0`；也可在 Actions 页面手动 `workflow_dispatch`。
-- 流程（`.github/workflows/build-and-push-image-ubuntu.yml`），两个原生构建 + 一个合并：
-  1. `build-push-amd64`：ubuntu-22.04 上 `cargo build --release`，构建并推送 **`<tag>-amd64`**；
-  2. `build-push-arm64`：ubuntu-22.04-arm 上原生构建，推送 **`<tag>-arm64`**；
-  3. `manifest`：用 `docker buildx imagetools create` 把两个 tag 合成多架构 **`<tag>`**。
+- 触发（`.github/workflows/build-and-push-image-ubuntu.yml`）：
+  - push 到 `main`，且改动涉及 `src/`、`Cargo.toml`、`Cargo.lock`、`DockerFile`、`.dockerignore`、`rust-toolchain.toml` 或 workflow 本身 → 发布 **`main`** 和 **`sha-<短SHA>`**；
+  - push `v*` tag → 发布 **`vX.Y.Z`**；
+  - `workflow_dispatch`（无输入）→ 按当前 ref 重跑，不产生版本号。
+- 每次发布前先跑 `test` job：fmt、clippy、单元测试；通过后才构建。
+- 两个原生构建 + 一个合并：
+  1. `build-push-amd64`：ubuntu-22.04 上 `cargo build --release`，推送 `<tag>-amd64`；
+  2. `build-push-arm64`：ubuntu-22.04-arm 上原生构建，推送 `<tag>-arm64`；
+  3. `manifest`：用 `docker buildx imagetools create` 合成多架构 `<tag>`。
 - 每次构建同时推送两个镜像库：
   - Docker Hub：`pfxuresources/img-server`
   - GHCR：`ghcr.io/feilewu/rust-img-server`
 - 依赖 secrets：`DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`；GHCR 使用自动注入的 `GITHUB_TOKEN`，workflow 已声明 `permissions: packages: write`。
-- 镜像 tag 取自 git tag 名（手动触发时取分支名），**不读** `Cargo.toml` 的 version。
-- README 里的镜像示例指向 `v1.1.1`（多架构）；下一次发版后应改成新的 tag，并同步 GHCR 示例。
+- 镜像 tag 取自 git ref，**不读** `Cargo.toml` 的 version。
+- 日常 main 发布不需要 bump 版本号；稳定版由 `cargo-release` 负责版本、Cargo.lock、README、commit、tag 的同步。
 
-## 发布步骤
-
-1. 确认 `cargo test --bin img-server` 通过、工作区干净。
-2. 把 `Cargo.toml` 的 `version` 改成与即将打的 tag 一致（当前 1.1.1，与镜像 tag `v1.1.1` 对齐）。
-3. 需要时同步 README 里的 `docker run` 示例 tag。
-4. 提交后打 tag 并推送：
+## 日常开发
 
 ```bash
-git tag -a v1.2.0 -m "v1.2.0"
-git push origin v1.2.0
+git push origin main
 ```
 
-5. 在 Actions 里确认三个 job（`build-push-amd64`、`build-push-arm64`、`manifest`）成功，再验证镜像与架构：
+- 自动发布 `main` 和 `sha-<短SHA>`。
+- 生产部署固定 `sha-*`，不要用会移动的 `main`。
+- 只有改源码/构建文件才会触发；改 README/docs 不会。
 
-```bash
-docker pull pfxuresources/img-server:v1.2.0
-docker buildx imagetools inspect pfxuresources/img-server:v1.2.0
+## 稳定版发布
 
-docker pull ghcr.io/feilewu/rust-img-server:v1.2.0
-docker buildx imagetools inspect ghcr.io/feilewu/rust-img-server:v1.2.0
-```
+配置在 `Cargo.toml` 的 `[package.metadata.release]`，包括：
+
+- 只允许从 `main` 发布
+- `publish = false`（不发 crates.io）
+- 自动 commit、打 `vX.Y.Z` tag、push
+- 自动更新 README 的 Docker Hub 镜像 tag
+
+步骤：
+
+1. 安装工具（一次性）：
+
+   ```bash
+   cargo install cargo-release
+   # 或 cargo binstall cargo-release
+   ```
+
+2. 同步 `main` 并预检查：
+
+   ```bash
+   git switch main
+   git pull --ff-only
+   cargo fmt --check
+   cargo clippy --bin img-server -- -D warnings
+   cargo test --bin img-server
+   ```
+
+3. 先 dry-run（不写文件、不提交）：
+
+   ```bash
+   cargo release patch
+   ```
+
+   - 修 bug：`patch`
+   - 新功能：`minor`
+   - 破坏性变更：`major`
+   - 指定版本：`cargo release 1.2.3`
+
+4. 正式执行：
+
+   ```bash
+   cargo release patch --execute
+   ```
+
+   它会自动 bump `Cargo.toml` / `Cargo.lock`、更新 README 镜像 tag、提交 `chore: 发布 vX.Y.Z`、打 `vX.Y.Z` tag，并 push `main` + tag。
+
+5. 在 Actions 里确认 `Build and publish image` 的四个 job 成功：
+   `Test before publish`、`build-push-amd64`、`build-push-arm64`、`manifest`。
+
+6. 验证镜像：
+
+   ```bash
+   docker pull pfxuresources/img-server:vX.Y.Z
+   docker buildx imagetools inspect pfxuresources/img-server:vX.Y.Z
+
+   docker pull ghcr.io/feilewu/rust-img-server:vX.Y.Z
+   docker buildx imagetools inspect ghcr.io/feilewu/rust-img-server:vX.Y.Z
+   ```
+
+完整的人读版步骤见仓库根目录 `RELEASING.md`。
 
 ## 本地构建镜像
 
@@ -47,18 +101,20 @@ Dockerfile **不编译**，只 `COPY target/release/img-server`，所以必须�
 
 ```bash
 cargo build --release
-docker build -f DockerFile -t pfxuresources/img-server:v1.2.0 .
+docker build -f DockerFile -t pfxuresources/img-server:dev .
 docker run -d --name img-server \
   -e UPLOAD_TOKEN=secret \
   -v "$PWD/uploads:/opt/work/uploads" \
   -p 3000:3000 \
-  pfxuresources/img-server:v1.2.0
+  pfxuresources/img-server:dev
 ```
 
 ## 已知坑
 
-- 部署以 `DockerFile` 为准：容器内 `user 1000`，README 示例不再用 `-u` 覆盖；挂载前需 `chown -R 1000:1000 uploads`。
-- 镜像 tag 与 git tag 同名，README 示例已同步为 `v1.1.1`；`Cargo.toml` 版本也保持一致。
+- 部署以 `DockerFile` 为准：容器内 `user 1000`，README 示例不用 `-u` 覆盖；挂载前需 `chown -R 1000:1000 uploads`。
+- `cargo-release` 会 push `main` 和 tag；release commit 也会触发一次 main 构建（`main` + `sha-*`），这是预期的。
+- 只有 `v*` tag 会触发发布；不要用任意 tag。
+- tag 已经推送但 workflow 失败时，不要移动/强推已有 tag；修复后发下一个 patch 版本。
 - GHCR package 首次推送默认是 private；需要匿名拉取时，在 GitHub Packages 设置里把 package 改为 public。
 - 如果 GHCR 推送返回 403，先检查 workflow 的 `permissions: packages: write` 是否被仓库/组织的 Actions 权限策略覆盖。
 - `v1.1.0` 及更早镜像是单架构 amd64；ARM 上拉旧 tag 需 `--platform linux/amd64` 或按 README 本地构建。

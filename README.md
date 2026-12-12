@@ -2,7 +2,8 @@
 
 [![CI](https://github.com/feilewu/rust-img-server/actions/workflows/ci.yml/badge.svg)](https://github.com/feilewu/rust-img-server/actions/workflows/ci.yml)
 
-push 到任意分支会自动跑格式检查、clippy、单元测试和二进制冒烟（amd64 + arm64），不产生任何镜像或构建产物。
+push 到任意分支会自动跑格式检查、clippy、单元测试和二进制冒烟（amd64 + arm64）。
+`main` 上的相关改动会自动发布 `main` 和 `sha-<短SHA>` 镜像；稳定版发布步骤见 [RELEASING.md](RELEASING.md)。
 
 
 ## 环境变量
@@ -47,12 +48,17 @@ docker run -d --name img-server \
 ```
 
 - 不要用 `-u` 覆盖容器用户，否则与 `DockerFile` 的 uid `1000` 不一致，挂载目录会写不进去。
-- 镜像 tag 与 git tag 同名，由 CI（`.github/workflows/build-and-push-image-ubuntu.yml`）在推送 tag 时构建并同时推送到：
+- 镜像由 CI（`.github/workflows/build-and-push-image-ubuntu.yml`）构建，并同时推送到：
   - Docker Hub：`pfxuresources/img-server`
   - GHCR：`ghcr.io/feilewu/rust-img-server`
-- `v1.1.1` 会同时发布到 GHCR；把上面的镜像名替换为 `ghcr.io/feilewu/rust-img-server:v1.1.1` 即可从 GHCR 拉取。
+- 发布通道：
+  - push `main`（源码/构建文件变化）→ `main`、`sha-<短SHA>`
+  - push `v*` tag → `vX.Y.Z`
+  - 两个通道都只产出多架构 manifest，GHCR 镜像名把 `pfxuresources/img-server` 换成 `ghcr.io/feilewu/rust-img-server` 即可。
+- 生产部署请固定 `sha-*` 或 `vX.Y.Z`，不要用会移动的 `main`。
 - GHCR 首次推送的 package 默认是 private；如需匿名拉取，在 GitHub Packages 设置里把该 package 改为 public。
-- CI 也可在 Actions 页面手动触发（workflow_dispatch）；从 `main` 触发会产出 `main` 及 `main-amd64` / `main-arm64`，并同时推送到两个镜像库。
+- Actions 页面仍可手动触发 `workflow_dispatch`（无输入），仅用于按当前 ref 重新发布，不产生版本号。
+- 稳定版发布用 `cargo-release` 一条命令完成，详见 [RELEASING.md](RELEASING.md)。
 
 ### 本地构建镜像
 
