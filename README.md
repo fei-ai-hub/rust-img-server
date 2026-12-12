@@ -57,7 +57,7 @@ docker run -d --name img-server \
   - 两个通道都只产出多架构 manifest，GHCR 镜像名把 `pfxuresources/img-server` 换成 `ghcr.io/feilewu/rust-img-server` 即可。
 - 生产部署请固定 `sha-*` 或 `vX.Y.Z`，不要用会移动的 `main`。
 - GHCR 首次推送的 package 默认是 private；如需匿名拉取，在 GitHub Packages 设置里把该 package 改为 public。
-- Actions 页面仍可手动触发 `workflow_dispatch`（无输入），仅用于按当前 ref 重新发布，不产生版本号。
+- Actions 页面仍可手动触发 `workflow_dispatch`（无输入，仅 main / v* tag），仅用于按当前 ref 重新发布，不产生版本号。
 - 稳定版发布用 `cargo-release` 一条命令完成，详见 [RELEASING.md](RELEASING.md)。
 
 ### 本地构建镜像

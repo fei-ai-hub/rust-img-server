@@ -8,7 +8,7 @@
 |---|---|---|
 | push 到 `main`（源码/构建文件变化） | `main`、`sha-<短SHA>` | 日常测试、预览、按 SHA 固定部署 |
 | push `v*` tag | `vX.Y.Z` | 稳定版 |
-| Actions 手动触发（无输入） | 按当前 ref 重新发布 | 失败重跑 |
+| Actions 手动触发（无输入，仅 main / v* tag） | 按当前 ref 重新发布 | 失败重跑 |
 
 两个镜像库都会推送：
 
@@ -27,7 +27,7 @@
 git push origin main
 ```
 
-只要改动涉及 `src/`、`Cargo.toml`、`Cargo.lock`、`DockerFile`、`.dockerignore`、`rust-toolchain.toml` 或发布 workflow，CI 就会：
+只要改动涉及 `src/`、`Cargo.toml`、`Cargo.lock`、`DockerFile`、`.dockerignore`、`rust-toolchain.toml` 或发布 workflow，发布 workflow 就会：
 
 1. 跑 `cargo fmt --check`、clippy、单元测试
 2. 构建 amd64 / arm64 镜像
