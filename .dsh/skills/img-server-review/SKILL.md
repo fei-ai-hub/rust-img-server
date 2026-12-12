@@ -38,7 +38,7 @@ description: Review checklist for rust-img-server changes — auth boundary, pat
 
 ## 6. 部署一致性
 
-- 版本号已对齐：`Cargo.toml` 1.1.0 = 最近 tag `v1.1.0` = README 镜像示例；发版时三者同步改。
+- 版本号已对齐：`Cargo.toml` 1.1.1 = 最近 tag `v1.1.1` = README 镜像示例；发版时三者同步改。
 - 部署以 `DockerFile` 为准：容器内 uid `1000`，README 不再用 `-u` 覆盖；`uploads` 卷需 uid 1000 可写。
 - 新依赖是否会破坏旧工具链（`rust-toolchain.toml` 固定版本）或 CI（ubuntu-22.04）。
 

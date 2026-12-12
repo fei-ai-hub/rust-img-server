@@ -17,12 +17,12 @@ description: Release rust-img-server — tag-driven GitHub Actions build and Doc
   - GHCR：`ghcr.io/feilewu/rust-img-server`
 - 依赖 secrets：`DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`；GHCR 使用自动注入的 `GITHUB_TOKEN`，workflow 已声明 `permissions: packages: write`。
 - 镜像 tag 取自 git tag 名（手动触发时取分支名），**不读** `Cargo.toml` 的 version。
-- README 里的镜像示例指向 `v1.1.0`（单架构）；下一次发版后应改成新的多架构 tag，并同步 GHCR 示例。
+- README 里的镜像示例指向 `v1.1.1`（多架构）；下一次发版后应改成新的 tag，并同步 GHCR 示例。
 
 ## 发布步骤
 
 1. 确认 `cargo test --bin img-server` 通过、工作区干净。
-2. 把 `Cargo.toml` 的 `version` 改成与即将打的 tag 一致（当前 1.1.0，与镜像 tag `v1.1.0` 对齐）。
+2. 把 `Cargo.toml` 的 `version` 改成与即将打的 tag 一致（当前 1.1.1，与镜像 tag `v1.1.1` 对齐）。
 3. 需要时同步 README 里的 `docker run` 示例 tag。
 4. 提交后打 tag 并推送：
 
@@ -58,7 +58,7 @@ docker run -d --name img-server \
 ## 已知坑
 
 - 部署以 `DockerFile` 为准：容器内 `user 1000`，README 示例不再用 `-u` 覆盖；挂载前需 `chown -R 1000:1000 uploads`。
-- 镜像 tag 与 git tag 同名，README 示例已同步为 `v1.1.0`；`Cargo.toml` 版本也保持一致。
+- 镜像 tag 与 git tag 同名，README 示例已同步为 `v1.1.1`；`Cargo.toml` 版本也保持一致。
 - GHCR package 首次推送默认是 private；需要匿名拉取时，在 GitHub Packages 设置里把 package 改为 public。
 - 如果 GHCR 推送返回 403，先检查 workflow 的 `permissions: packages: write` 是否被仓库/组织的 Actions 权限策略覆盖。
 - `v1.1.0` 及更早镜像是单架构 amd64；ARM 上拉旧 tag 需 `--platform linux/amd64` 或按 README 本地构建。
