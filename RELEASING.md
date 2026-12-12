@@ -106,15 +106,16 @@ cargo binstall cargo-release
    - 预期 job：`Test before publish`、`build-push-amd64`、`build-push-arm64`、`manifest`
    - 成功后，tag 会发布到 Docker Hub 和 GHCR
 
-6. 验证镜像：
+6. 验证镜像（功能测试只拉 GHCR；Docker Hub 只检查 manifest/digest）：
 
    ```bash
    docker buildx imagetools inspect pfxuresources/img-server:vX.Y.Z
    docker buildx imagetools inspect ghcr.io/feilewu/rust-img-server:vX.Y.Z
 
-   docker pull pfxuresources/img-server:vX.Y.Z
    docker pull ghcr.io/feilewu/rust-img-server:vX.Y.Z
    ```
+
+   > 测试约定：后续功能测试只使用 GHCR 镜像；Docker Hub 只做 manifest/digest 校验，不执行 `docker pull` 或运行测试。Docker Hub 的 mirror 可能很慢/不稳定。
 
 7. 部署时固定版本或 digest：
 

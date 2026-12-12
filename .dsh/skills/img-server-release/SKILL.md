@@ -83,15 +83,16 @@ git push origin main
 5. 在 Actions 里确认 `Build and publish image` 的四个 job 成功：
    `Test before publish`、`build-push-amd64`、`build-push-arm64`、`manifest`。
 
-6. 验证镜像：
+6. 验证镜像（功能测试只拉 GHCR；Docker Hub 只检查 manifest/digest）：
 
    ```bash
-   docker pull pfxuresources/img-server:vX.Y.Z
    docker buildx imagetools inspect pfxuresources/img-server:vX.Y.Z
+   docker buildx imagetools inspect ghcr.io/feilewu/rust-img-server:vX.Y.Z
 
    docker pull ghcr.io/feilewu/rust-img-server:vX.Y.Z
-   docker buildx imagetools inspect ghcr.io/feilewu/rust-img-server:vX.Y.Z
    ```
+
+   > 测试约定：后续功能测试只使用 GHCR 镜像；Docker Hub 只做 manifest/digest 校验，不执行 `docker pull` 或运行测试。Docker Hub 的 mirror 可能很慢/不稳定。
 
 完整的人读版步骤见仓库根目录 `RELEASING.md`。
 
