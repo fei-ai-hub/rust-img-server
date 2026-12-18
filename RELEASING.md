@@ -8,7 +8,7 @@
 
 | 触发 | 行为 | 镜像产物 |
 | --- | --- | --- |
-| push 到 `main`（源码/构建文件变化） | `main-image.yml` 调用组织 reusable workflow 发布开发镜像 | `ghcr.io/fei-ai-hub/rust-img-server:main` |
+| push 到 `main` / PR | 仅运行 `ci.yml` 测试与镜像构建检查，不发布镜像 | 无 |
 | push 稳定版 annotated tag `vX.Y.Z` | `release.yml` 校验 tag/版本声明/默认分支 CI 后创建 GitHub Release 并发布镜像 | `ghcr.io/fei-ai-hub/rust-img-server:vX.Y.Z` + `latest` |
 | `workflow_dispatch --ref vX.Y.Z` | 对已有 tag 重跑 `release.yml`（Release 已存在时保持幂等） | 同上 |
 | PR / 其他分支 push | 仅运行 CI 测试 | 无 |
@@ -29,7 +29,7 @@
 5. 二进制冒烟测试
 6. `docker-build`：构建镜像并对容器的 `/healthz`、`/readyz` 做冒烟检查
 
-不需要为日常改动修改版本号。需要固定某次 `main` 构建时，使用 `main` workflow 输出的 GHCR digest 部署（不用于生产长期部署）。
+不需要为日常改动修改版本号。日常提交只运行 CI，不发布镜像；生产部署使用稳定版 tag 对应的固定版本镜像。
 
 ## 稳定版发布
 
@@ -118,7 +118,6 @@
 ## 相关 workflow 与脚本
 
 - `.github/workflows/ci.yml`：默认分支 push/PR 的格式、clippy、测试、冒烟和镜像构建检查
-- `.github/workflows/main-image.yml`：`main` 开发镜像发布（调用组织 reusable workflow）
 - `.github/workflows/release.yml`：tag 驱动的校验、GitHub Release 和 GHCR 正式发布
 - `.github/workflows/ghcr-cleanup.yml`：每周清理 30 天前的 untagged GHCR 版本（`account: fei-ai-hub`；手动触发默认 dry-run）
 - `scripts/check_release_version.py`：版本声明一致性校验

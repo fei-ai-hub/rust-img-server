@@ -79,4 +79,4 @@ curl -fsS http://127.0.0.1:3000/readyz                            # 期望 {"sta
 
 CI（`.github/workflows/ci.yml`）在 push 到 `main` / PR 时运行 `test`（fmt、clippy、单元测试、release 构建、二进制冒烟）和 `docker-build`（构建镜像并冒烟 `/healthz`、`/readyz`）。
 
-`main` 上涉及源码/构建文件的 push 还会由 `.github/workflows/main-image.yml` 调用组织 reusable workflow 自动发布 GHCR 的 `main` 镜像（不推送到其他镜像库，也不创建 `sha-*`）；稳定版由 tag 驱动的 `release.yml` 创建 GitHub Release 并发布 GHCR 的 `vX.Y.Z` + `latest`。发布步骤见仓库根目录 `RELEASING.md`，或转 `img-server-release` skill。
+push 到 `main` / PR 只运行 `ci.yml`，不发布镜像；稳定版由 tag 驱动的 `release.yml` 创建 GitHub Release 并发布 GHCR 的 `vX.Y.Z` + `latest`。发布步骤见仓库根目录 `RELEASING.md`，或转 `img-server-release` skill。

@@ -93,7 +93,7 @@ docker compose -f compose.yaml -f compose.dev.yaml up -d --build
 ## 镜像与发布
 
 - 镜像库：`ghcr.io/fei-ai-hub/rust-img-server`（GHCR，Public，多架构 `linux/amd64` + `linux/arm64`）
-- 日常开发：push `main` 且涉及源码/构建文件时，通过组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/rust-img-server:main` 开发镜像；生产部署不要使用 `main`。
+- 日常开发：push `main` / PR 只运行 `ci.yml`（测试与镜像构建检查），不发布镜像。
 - 稳定版发布：采用 tag 驱动流程。维护者在收到明确发布指令后提交版本号变更并推送 `main`，等待 CI 通过后创建 annotated tag `vX.Y.Z` 并推送；`.github/workflows/release.yml` 校验 tag、版本声明和默认分支 CI 后创建 GitHub Release，并通过组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/rust-img-server:vX.Y.Z` + `latest`。
 - 发布后可在未登录 GHCR 的环境验证匿名拉取：
 
