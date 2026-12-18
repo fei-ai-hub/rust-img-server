@@ -140,26 +140,7 @@ async fn save_auth_record(path: &std::path::Path, record: &AuthRecord) -> Result
         .and_then(|name| name.to_str())
         .unwrap_or("auth.json");
     let temp_path = path.with_file_name(format!(".{}.{}.tmp", file_name, Uuid::new_v4()));
-    fs::write(&temp_path, content).await.map_err(|error| {
-        format!(
-            "failed to write auth state temp file {}: {}",
-            temp_path.display(),
-            error
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
-            .await
-            .map_err(|error| {
-                format!(
-                    "failed to set permissions on auth state {}: {}",
-                    temp_path.display(),
-                    error
-                )
-            })?;
-    }
+    write_auth_temp_file(&temp_path, &content).await?;
     if let Err(error) = fs::rename(&temp_path, path).await {
         let _ = fs::remove_file(&temp_path).await;
         return Err(format!(
@@ -169,6 +150,45 @@ async fn save_auth_record(path: &std::path::Path, record: &AuthRecord) -> Result
         ));
     }
     Ok(())
+}
+
+async fn write_auth_temp_file(temp_path: &std::path::Path, content: &[u8]) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(temp_path).await.map_err(|error| {
+        format!(
+            "failed to create auth state temp file {}: {}",
+            temp_path.display(),
+            error
+        )
+    })?;
+    let result = async {
+        file.write_all(content).await.map_err(|error| {
+            format!(
+                "failed to write auth state temp file {}: {}",
+                temp_path.display(),
+                error
+            )
+        })?;
+        file.flush().await.map_err(|error| {
+            format!(
+                "failed to flush auth state temp file {}: {}",
+                temp_path.display(),
+                error
+            )
+        })?;
+        Ok::<(), String>(())
+    }
+    .await;
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(temp_path).await;
+    }
+    result
 }
 
 #[derive(Clone, Debug)]
@@ -2926,5 +2946,37 @@ mod tests {
             .to_string();
         let _ = fs::remove_file(std::path::Path::new("uploads").join(&uploaded_rel)).await;
         let _ = fs::remove_dir_all(std::path::Path::new("uploads").join(&dir_name)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auth_temp_file_is_created_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("img-auth-temp-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let temp_path = dir.join("auth.tmp");
+        write_auth_temp_file(&temp_path, b"secret").await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&temp_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn save_auth_record_cleans_temp_file_when_rename_fails() {
+        let dir = std::env::temp_dir().join(format!("img-auth-rename-{}", Uuid::new_v4()));
+        let target = dir.join("auth.json");
+        fs::create_dir_all(&target).await.unwrap();
+        let result = save_auth_record(&target, &AuthRecord::default()).await;
+        assert!(result.is_err());
+        let mut entries = Vec::new();
+        let mut reader = fs::read_dir(&dir).await.unwrap();
+        while let Some(entry) = reader.next_entry().await.unwrap() {
+            entries.push(entry.file_name());
+        }
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], "auth.json");
+        let _ = fs::remove_dir_all(&dir).await;
     }
 }

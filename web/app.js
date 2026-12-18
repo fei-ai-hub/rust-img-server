@@ -491,14 +491,35 @@
   }
 
   async function logout() {
+    clearError();
     try {
-      await apiFetch("/api/session", { method: "DELETE" });
-    } catch (_error) {
-      // 即使网络失败也清理本地界面状态
+      let response = await apiFetch("/api/session", { method: "DELETE" });
+      if (response.status === 403) {
+        const sessionResponse = await apiFetch("/api/session");
+        if (sessionResponse.status === 401) {
+          resetSession();
+          showLoginPanel("");
+          passwordInput.value = "";
+          return;
+        }
+        if (sessionResponse.ok) {
+          const info = await sessionResponse.json();
+          if (typeof info.csrf_token === "string") {
+            csrfToken = info.csrf_token;
+          }
+          response = await apiFetch("/api/session", { method: "DELETE" });
+        }
+      }
+      if (response.status === 204 || response.status === 401) {
+        resetSession();
+        showLoginPanel("");
+        passwordInput.value = "";
+        return;
+      }
+      showError(`退出登录失败（HTTP ${response.status}），请重试。`);
+    } catch (error) {
+      showError(error instanceof Error ? error.message : "退出登录失败，请重试");
     }
-    resetSession();
-    showLoginPanel("");
-    passwordInput.value = "";
   }
 
   loginForm.addEventListener("submit", async (event) => {
