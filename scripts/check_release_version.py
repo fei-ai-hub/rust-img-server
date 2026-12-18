@@ -27,7 +27,7 @@ CHECKS = [
 
 def main():
     parser = argparse.ArgumentParser(description="Check release version declarations")
-    parser.add_argument("--version", required=True, help="release tag, e.g. v1.3.0")
+    parser.add_argument("--version", required=True, help="release tag, e.g. v1.4.0")
     parser.add_argument("--root", default=".", help="repository root")
     args = parser.parse_args()
 
