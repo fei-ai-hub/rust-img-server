@@ -5,18 +5,20 @@ use argon2::{
 use async_trait::async_trait;
 use axum::{
     body::{Bytes, Empty},
-    extract::{FromRequest, Path, RequestParts},
-    http::{header, HeaderMap, HeaderName, HeaderValue},
+    extract::{Extension, FromRequest, Path, RequestParts},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method},
     response::IntoResponse,
     routing::{delete, get, post},
     AddExtensionLayer, Json, Router,
 };
 use chrono::Local;
 use hyper::{body::HttpBody, Body, Response, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -32,6 +34,14 @@ const AUTH_FILE_ENV: &str = "RUST_IMG_SERVER_AUTH_FILE";
 const AUTH_FILE_DEFAULT: &str = "data/auth.json";
 const MIN_PASSWORD_CHARS: usize = 8;
 const MAX_PASSWORD_CHARS: usize = 128;
+const SESSION_COOKIE_NAME: &str = "img_server_session";
+const SESSION_MAX_AGE_SECS: u64 = 86_400;
+const SESSION_TTL: Duration = Duration::from_secs(SESSION_MAX_AGE_SECS);
+const LOGIN_FAILURE_LIMIT: usize = 10;
+const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const COOKIE_SECURE_ENV: &str = "RUST_IMG_SERVER_COOKIE_SECURE";
+const SESSION_BODY_LIMIT: usize = 16 * 1024;
+const CSRF_HEADER: &str = "x-csrf-token";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct AuthRecord {
@@ -161,10 +171,78 @@ async fn save_auth_record(path: &std::path::Path, record: &AuthRecord) -> Result
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+struct SessionData {
+    username: String,
+    must_change_password: bool,
+    csrf_token: String,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct SessionAuth {
+    id: String,
+    username: String,
+    must_change_password: bool,
+    csrf_token: String,
+}
+
+struct LoginFailureTracker {
+    limit: usize,
+    window: Duration,
+    failures: HashMap<String, Vec<Instant>>,
+}
+
+impl LoginFailureTracker {
+    fn new(limit: usize, window: Duration) -> Self {
+        Self {
+            limit,
+            window,
+            failures: HashMap::new(),
+        }
+    }
+
+    fn check(&mut self, username: &str, now: Instant) -> Option<u64> {
+        let failures = self.failures.get_mut(username)?;
+        match now.checked_sub(self.window) {
+            Some(cutoff) => failures.retain(|time| *time > cutoff),
+            None => failures.clear(),
+        }
+        if failures.is_empty() {
+            self.failures.remove(username);
+            return None;
+        }
+        if failures.len() < self.limit {
+            return None;
+        }
+        let oldest = *failures.iter().min()?;
+        let retry_after = oldest
+            .checked_add(self.window)
+            .and_then(|deadline| deadline.checked_duration_since(now))
+            .map(|duration| duration.as_secs().max(1))
+            .unwrap_or(1);
+        Some(retry_after)
+    }
+
+    fn record_failure(&mut self, username: &str, now: Instant) {
+        let _ = self.check(username, now);
+        self.failures
+            .entry(username.to_string())
+            .or_default()
+            .push(now);
+    }
+
+    fn clear(&mut self, username: &str) {
+        self.failures.remove(username);
+    }
+}
+
 #[derive(Clone)]
 struct AuthState {
     path: Arc<std::path::PathBuf>,
     record: Arc<tokio::sync::Mutex<AuthRecord>>,
+    sessions: Arc<tokio::sync::Mutex<HashMap<String, SessionData>>>,
+    login_failures: Arc<tokio::sync::Mutex<LoginFailureTracker>>,
     cookie_secure: bool,
 }
 
@@ -173,6 +251,11 @@ impl AuthState {
         Self {
             path: Arc::new(path),
             record: Arc::new(tokio::sync::Mutex::new(record)),
+            sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            login_failures: Arc::new(tokio::sync::Mutex::new(LoginFailureTracker::new(
+                LOGIN_FAILURE_LIMIT,
+                LOGIN_FAILURE_WINDOW,
+            ))),
             cookie_secure,
         }
     }
@@ -198,6 +281,370 @@ impl AuthState {
         *record = updated.clone();
         Ok(updated)
     }
+
+    async fn create_session(
+        &self,
+        username: &str,
+        must_change_password: bool,
+    ) -> Result<(String, SessionData), String> {
+        let id = random_hex(32)?;
+        let csrf_token = random_hex(32)?;
+        let session = SessionData {
+            username: username.to_string(),
+            must_change_password,
+            csrf_token,
+            expires_at: Instant::now() + SESSION_TTL,
+        };
+        let mut sessions = self.sessions.lock().await;
+        let now = Instant::now();
+        sessions.retain(|_, stored| stored.expires_at > now);
+        sessions.insert(id.clone(), session.clone());
+        Ok((id, session))
+    }
+
+    async fn session(&self, id: &str) -> Option<SessionData> {
+        let mut sessions = self.sessions.lock().await;
+        let now = Instant::now();
+        if let Some(session) = sessions.get(id) {
+            if session.expires_at > now {
+                return Some(session.clone());
+            }
+        }
+        sessions.remove(id);
+        None
+    }
+
+    async fn remove_session(&self, id: &str) {
+        self.sessions.lock().await.remove(id);
+    }
+
+    async fn remove_sessions_for(&self, username: &str) {
+        self.sessions
+            .lock()
+            .await
+            .retain(|_, session| session.username != username);
+    }
+}
+
+fn random_hex(bytes: usize) -> Result<String, String> {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::getrandom(&mut buffer)
+        .map_err(|error| format!("failed to generate random token: {}", error))?;
+    let mut output = String::with_capacity(bytes * 2);
+    for byte in buffer {
+        output.push_str(&format!("{:02x}", byte));
+    }
+    Ok(output)
+}
+
+fn session_id_from_cookie(headers: &HeaderMap) -> Option<String> {
+    let header = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in header.split(';') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix("img_server_session=") {
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn csrf_matches(headers: &HeaderMap, expected: &str) -> bool {
+    headers
+        .get(CSRF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
+        .unwrap_or(false)
+}
+
+fn session_cookie_header(id: &str, secure: bool) -> String {
+    format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}",
+        SESSION_COOKIE_NAME,
+        id,
+        SESSION_MAX_AGE_SECS,
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+fn clear_session_cookie_header(secure: bool) -> String {
+    format!(
+        "{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}",
+        SESSION_COOKIE_NAME,
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+fn is_safe_method(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
+fn json_response<T: Serialize>(
+    status: StatusCode,
+    value: &T,
+    cookie: Option<String>,
+) -> Response<Body> {
+    let body = match serde_json::to_vec(value) {
+        Ok(body) => body,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, None),
+    };
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(cookie) = cookie {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            headers.insert(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+fn empty_response(status: StatusCode) -> Response<Body> {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+fn error_response(status: StatusCode, error: Option<&str>) -> Response<Body> {
+    match error {
+        Some(error) => json_response(status, &serde_json::json!({ "error": error }), None),
+        None => empty_response(status),
+    }
+}
+
+fn unauthorized_response() -> Response<Body> {
+    let mut response = empty_response(StatusCode::UNAUTHORIZED);
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+fn forbidden_response() -> Response<Body> {
+    empty_response(StatusCode::FORBIDDEN)
+}
+
+fn too_many_requests_response(retry_after: u64) -> Response<Body> {
+    let mut response = empty_response(StatusCode::TOO_MANY_REQUESTS);
+    if let Ok(value) = HeaderValue::from_str(&retry_after.max(1).to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+#[async_trait]
+impl<B> FromRequest<B> for SessionAuth
+where
+    B: Send,
+{
+    type Rejection = Response<Body>;
+
+    async fn from_request(req: &mut RequestParts<B>) -> Result<Self, Self::Rejection> {
+        let auth = req
+            .extensions()
+            .and_then(|extensions| extensions.get::<AuthState>())
+            .cloned()
+            .ok_or_else(unauthorized_response)?;
+        let method = req.method().clone();
+        let headers = req.headers().cloned().ok_or_else(unauthorized_response)?;
+        let id = session_id_from_cookie(&headers).ok_or_else(unauthorized_response)?;
+        let session = auth.session(&id).await.ok_or_else(unauthorized_response)?;
+        if !is_safe_method(&method) && !csrf_matches(&headers, &session.csrf_token) {
+            return Err(forbidden_response());
+        }
+        Ok(Self {
+            id,
+            username: session.username,
+            must_change_password: session.must_change_password,
+            csrf_token: session.csrf_token,
+        })
+    }
+}
+
+struct SessionJson<T>(T);
+
+#[async_trait]
+impl<T> FromRequest<Body> for SessionJson<T>
+where
+    T: DeserializeOwned,
+{
+    type Rejection = StatusCode;
+
+    async fn from_request(req: &mut RequestParts<Body>) -> Result<Self, Self::Rejection> {
+        if let Some(length) = req
+            .headers()
+            .and_then(|headers| headers.get(header::CONTENT_LENGTH))
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            if length > SESSION_BODY_LIMIT as u64 {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+        }
+        let body = req.take_body().ok_or(StatusCode::BAD_REQUEST)?;
+        let data = read_limited(body, SESSION_BODY_LIMIT).await?;
+        let value = serde_json::from_slice::<T>(&data).map_err(|_| StatusCode::BAD_REQUEST)?;
+        Ok(Self(value))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangePasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionInfo {
+    username: String,
+    must_change_password: bool,
+    csrf_token: String,
+}
+
+async fn session_info(session: SessionAuth) -> Response<Body> {
+    json_response(
+        StatusCode::OK,
+        &SessionInfo {
+            username: session.username,
+            must_change_password: session.must_change_password,
+            csrf_token: session.csrf_token,
+        },
+        None,
+    )
+}
+
+async fn session_login(
+    Extension(auth): Extension<AuthState>,
+    SessionJson(req): SessionJson<LoginReq>,
+) -> Response<Body> {
+    let record = auth.record_snapshot().await;
+    let now = Instant::now();
+    let limited = {
+        let mut tracker = auth.login_failures.lock().await;
+        tracker.check(&record.username, now)
+    };
+    if let Some(retry_after) = limited {
+        return too_many_requests_response(retry_after);
+    }
+
+    let authenticated = if req.username == record.username {
+        match record.password_hash.clone() {
+            Some(hash) => {
+                let password = req.password.clone();
+                tokio::task::spawn_blocking(move || verify_password(&password, &hash))
+                    .await
+                    .unwrap_or(false)
+            }
+            None => record.must_change_password && req.password.is_empty(),
+        }
+    } else {
+        false
+    };
+
+    if !authenticated {
+        auth.login_failures
+            .lock()
+            .await
+            .record_failure(&record.username, Instant::now());
+        return unauthorized_response();
+    }
+    auth.login_failures.lock().await.clear(&record.username);
+
+    match auth
+        .create_session(&record.username, record.must_change_password)
+        .await
+    {
+        Ok((id, session)) => json_response(
+            StatusCode::OK,
+            &SessionInfo {
+                username: session.username,
+                must_change_password: session.must_change_password,
+                csrf_token: session.csrf_token,
+            },
+            Some(session_cookie_header(&id, auth.cookie_secure)),
+        ),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, None),
+    }
+}
+
+async fn session_change_password(
+    Extension(auth): Extension<AuthState>,
+    session: SessionAuth,
+    SessionJson(req): SessionJson<ChangePasswordReq>,
+) -> Response<Body> {
+    let record = auth.record_snapshot().await;
+    if session.username != record.username {
+        return unauthorized_response();
+    }
+    let current_ok = match record.password_hash.clone() {
+        Some(hash) => {
+            let current = req.current_password.clone();
+            tokio::task::spawn_blocking(move || verify_password(&current, &hash))
+                .await
+                .unwrap_or(false)
+        }
+        None => record.must_change_password && req.current_password.is_empty(),
+    };
+    if !current_ok {
+        return error_response(StatusCode::BAD_REQUEST, Some("current_password_incorrect"));
+    }
+    if validate_new_password(&req.new_password, &req.current_password).is_err() {
+        return error_response(StatusCode::BAD_REQUEST, Some("invalid_new_password"));
+    }
+    let updated = match auth.update_password_hash(req.new_password).await {
+        Ok(updated) => updated,
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, None),
+    };
+    auth.remove_sessions_for(&updated.username).await;
+    match auth
+        .create_session(&updated.username, updated.must_change_password)
+        .await
+    {
+        Ok((id, new_session)) => json_response(
+            StatusCode::OK,
+            &SessionInfo {
+                username: new_session.username,
+                must_change_password: new_session.must_change_password,
+                csrf_token: new_session.csrf_token,
+            },
+            Some(session_cookie_header(&id, auth.cookie_secure)),
+        ),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, None),
+    }
+}
+
+async fn session_logout(
+    Extension(auth): Extension<AuthState>,
+    session: SessionAuth,
+) -> Response<Body> {
+    auth.remove_session(&session.id).await;
+    let mut response = empty_response(StatusCode::NO_CONTENT);
+    if let Ok(value) = HeaderValue::from_str(&clear_session_cookie_header(auth.cookie_secure)) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
 }
 
 fn static_response(content_type: &'static str, body: &'static str) -> Response<Body> {
@@ -861,6 +1308,19 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let auth_path = std::env::var(AUTH_FILE_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(AUTH_FILE_DEFAULT));
+    let cookie_secure = std::env::var(COOKIE_SECURE_ENV)
+        .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let auth_state = match AuthState::load(auth_path, cookie_secure).await {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("{}", error);
+            std::process::exit(1);
+        }
+    };
 
     let app = Router::new()
         .route("/", get(index_html))
@@ -868,11 +1328,17 @@ async fn main() {
         .route("/assets/app.js", get(app_js))
         .route("/api/images", get(list_images))
         .route("/api/images/*path", delete(delete_image))
+        .route(
+            "/api/session",
+            get(session_info).post(session_login).delete(session_logout),
+        )
+        .route("/api/session/password", post(session_change_password))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/upload", post(upload))
         .route("/uploads/*path", get(serve_image))
         .layer(AddExtensionLayer::new(token))
+        .layer(AddExtensionLayer::new(auth_state))
         .layer(AddExtensionLayer::new(UploadLimiter::new(
             MAX_CONCURRENT_UPLOADS,
         )));
@@ -1014,12 +1480,33 @@ mod tests {
     }
 
     fn app_with_token_and_limiter(token: &str, limiter: UploadLimiter) -> Router {
+        app_with_token_and_limiter_and_auth(
+            token,
+            limiter,
+            AuthState::new(
+                std::env::temp_dir().join(format!("img-server-auth-{}.json", Uuid::new_v4())),
+                AuthRecord::default(),
+                false,
+            ),
+        )
+    }
+
+    fn app_with_token_and_limiter_and_auth(
+        token: &str,
+        limiter: UploadLimiter,
+        auth_state: AuthState,
+    ) -> Router {
         Router::new()
             .route("/", get(index_html))
             .route("/assets/app.css", get(app_css))
             .route("/assets/app.js", get(app_js))
             .route("/api/images", get(list_images))
             .route("/api/images/*path", delete(delete_image))
+            .route(
+                "/api/session",
+                get(session_info).post(session_login).delete(session_logout),
+            )
+            .route("/api/session/password", post(session_change_password))
             .route("/healthz", get(healthz))
             .route("/readyz", get(readyz))
             .route("/upload", post(upload))
@@ -1028,6 +1515,7 @@ mod tests {
                 token.to_string(),
             ))))
             .layer(AddExtensionLayer::new(limiter))
+            .layer(AddExtensionLayer::new(auth_state))
     }
 
     #[test]
@@ -1847,5 +2335,342 @@ mod tests {
             reloaded.password_hash.as_deref().unwrap()
         ));
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    fn test_auth_state() -> AuthState {
+        AuthState::new(
+            std::env::temp_dir().join(format!("img-server-auth-{}.json", Uuid::new_v4())),
+            AuthRecord::default(),
+            false,
+        )
+    }
+
+    fn app_with_auth_state(token: &str, auth: AuthState) -> Router {
+        app_with_token_and_limiter_and_auth(token, UploadLimiter::new(MAX_CONCURRENT_UPLOADS), auth)
+    }
+
+    async fn login_request(
+        app: &Router,
+        username: &str,
+        password: &str,
+    ) -> (StatusCode, Option<String>, serde_json::Value) {
+        let body = serde_json::json!({ "username": username, "password": password }).to_string();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, cookie, json)
+    }
+
+    #[tokio::test]
+    async fn session_login_initial_empty_password_sets_cookie_and_requires_change() {
+        let state = test_auth_state();
+        let app = app_with_auth_state("secret", state);
+        let (status, cookie, _) = login_request(&app, "admin", "").await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = cookie.expect("missing set-cookie");
+        let first = cookie.split(';').next().unwrap().to_string();
+        assert!(first.starts_with("img_server_session="));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+        assert!(cookie.contains("Max-Age=86400"));
+        assert!(!cookie.contains("Secure"));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/session")
+                    .header(header::COOKIE, &first)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(info["username"], "admin");
+        assert_eq!(info["must_change_password"], true);
+        assert!(!info["csrf_token"].as_str().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn password_change_requires_csrf_and_valid_password_then_persists() {
+        let dir = std::env::temp_dir().join(format!("img-server-auth-flow-{}", Uuid::new_v4()));
+        let path = dir.join("auth.json");
+        let state = AuthState::new(path.clone(), AuthRecord::default(), false);
+        let app = app_with_auth_state("secret", state);
+
+        let (status, cookie, info) = login_request(&app, "admin", "").await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = cookie.expect("missing cookie");
+        let cookie_pair = cookie.split(';').next().unwrap().to_string();
+        let csrf = info["csrf_token"].as_str().unwrap().to_string();
+
+        let change_body = r#"{"current_password":"","new_password":"12345678"}"#;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session/password")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::from(change_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let weak_body = r#"{"current_password":"","new_password":"1234567"}"#;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session/password")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie_pair)
+                    .header(CSRF_HEADER, &csrf)
+                    .body(Body::from(weak_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let wrong_current_body = r#"{"current_password":"wrong","new_password":"12345678"}"#;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session/password")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie_pair)
+                    .header(CSRF_HEADER, &csrf)
+                    .body(Body::from(wrong_current_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session/password")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie_pair)
+                    .header(CSRF_HEADER, &csrf)
+                    .body(Body::from(change_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let new_cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let new_body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let new_info: serde_json::Value = serde_json::from_slice(&new_body).unwrap();
+        assert_eq!(new_info["must_change_password"], false);
+        assert_ne!(new_cookie, cookie_pair);
+
+        let old_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/session")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(old_response.status(), StatusCode::UNAUTHORIZED);
+
+        let reloaded = load_auth_record(&path).await.unwrap();
+        assert!(!reloaded.must_change_password);
+        assert!(verify_password(
+            "12345678",
+            reloaded.password_hash.as_deref().unwrap()
+        ));
+
+        let (status, _, _) = login_request(&app, "admin", "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, info) = login_request(&app, "admin", "12345678").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(info["must_change_password"], false);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn session_logout_invalidates_cookie_and_clears_it() {
+        let state = test_auth_state();
+        let app = app_with_auth_state("secret", state);
+        let (_, cookie, info) = login_request(&app, "admin", "").await;
+        let cookie_pair = cookie.unwrap().split(';').next().unwrap().to_string();
+        let csrf = info["csrf_token"].as_str().unwrap().to_string();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/session")
+                    .header(header::COOKIE, &cookie_pair)
+                    .header(CSRF_HEADER, &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let cleared = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cleared.contains("Max-Age=0"));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/session")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn login_failures_are_rate_limited() {
+        let state = test_auth_state();
+        let app = app_with_auth_state("secret", state);
+        for _ in 0..10 {
+            let (status, _, _) = login_request(&app, "admin", "wrong").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let body = serde_json::json!({ "username": "admin", "password": "wrong" }).to_string();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().get(header::RETRY_AFTER).is_some());
+
+        let state = test_auth_state();
+        let app = app_with_auth_state("secret", state);
+        for _ in 0..9 {
+            let (status, _, _) = login_request(&app, "admin", "wrong").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _, _) = login_request(&app, "admin", "").await;
+        assert_eq!(status, StatusCode::OK);
+        for _ in 0..9 {
+            let (status, _, _) = login_request(&app, "admin", "wrong").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
+    async fn cookie_secure_env_flag_adds_secure_attribute() {
+        let state = AuthState::new(
+            std::env::temp_dir().join(format!("img-server-auth-secure-{}.json", Uuid::new_v4())),
+            AuthRecord::default(),
+            true,
+        );
+        let app = app_with_auth_state("secret", state);
+        let (status, cookie, _) = login_request(&app, "admin", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(cookie.unwrap().contains("; Secure"));
+    }
+
+    #[tokio::test]
+    async fn session_body_over_limit_is_rejected() {
+        let state = test_auth_state();
+        let app = app_with_auth_state("secret", state);
+        let body = format!(
+            r#"{{"username":"admin","password":"{}"}}"#,
+            "a".repeat(SESSION_BODY_LIMIT)
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn login_failure_tracker_prunes_old_attempts() {
+        let base = std::time::Instant::now();
+        let mut tracker = LoginFailureTracker::new(2, std::time::Duration::from_secs(60));
+        assert_eq!(tracker.check("admin", base), None);
+        tracker.record_failure("admin", base);
+        assert_eq!(tracker.check("admin", base), None);
+        tracker.record_failure("admin", base + std::time::Duration::from_secs(1));
+        assert!(tracker
+            .check("admin", base + std::time::Duration::from_secs(1))
+            .is_some());
+        assert_eq!(
+            tracker.check("admin", base + std::time::Duration::from_secs(61)),
+            None
+        );
+        tracker.record_failure("admin", base + std::time::Duration::from_secs(62));
+        tracker.clear("admin");
+        assert_eq!(
+            tracker.check("admin", base + std::time::Duration::from_secs(62)),
+            None
+        );
     }
 }
