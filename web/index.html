@@ -93,6 +93,19 @@
         <p>正在加载图片列表...</p>
       </div>
       <div id="image-grid" class="image-grid"></div>
+      <div id="pagination" class="pagination" hidden>
+        <button id="prev-page" class="button secondary" type="button">上一页</button>
+        <span id="page-info" class="muted"></span>
+        <button id="next-page" class="button secondary" type="button">下一页</button>
+        <label class="page-size-label" for="page-size">每页
+          <select id="page-size">
+            <option value="24" selected>24</option>
+            <option value="48">48</option>
+            <option value="96">96</option>
+          </select>
+          张
+        </label>
+      </div>
     </section>
   </main>
 </body>
