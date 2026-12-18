@@ -4,11 +4,12 @@
 
 ## 鉴权
 
-- 现有业务接口 `POST /upload`、`GET /api/images`、`DELETE /api/images/*path` 继续支持请求头 `Authorization: Bearer <UPLOAD_TOKEN>`，状态码和 `WWW-Authenticate: Bearer` 行为保持不变；同时支持 Web 会话 Cookie（详见“会话与账户”）。
+- 现有业务接口 `POST /upload`、`GET /api/images`、`DELETE /api/images/*path` 以及缩略图接口 `GET /thumbnails/*path` 继续支持请求头 `Authorization: Bearer <UPLOAD_TOKEN>`，状态码和 `WWW-Authenticate: Bearer` 行为保持不变；同时支持 Web 会话 Cookie（详见“会话与账户”）。
 - 使用 Cookie 会话的 `POST`/`DELETE` 请求必须携带 `X-CSRF-Token: <csrf_token>`；Bearer token 请求不需要 CSRF。
 - 如果请求带有 `Authorization` 头，则只按 Bearer token 校验，不会回退到 Cookie 会话。
 - 会话处于 `must_change_password=true` 时，访问 `GET /api/images`、`DELETE /api/images/*path`、`POST /upload` 返回 `403` 和 `{"error":"password_change_required"}`。
 - `GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
+- 元数据索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存默认 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存默认 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖）；这些文件不属于公开上传目录。
 
 
 ## 会话与账户
@@ -129,6 +130,9 @@ Content-Type: application/json
 - `Content-Type` 按扩展名映射：`png` → `image/png`，`webp` → `image/webp`，`jpg`/`jpeg` → `image/jpeg`，`gif` → `image/gif`，其他 → `application/octet-stream`
 - `X-Content-Type-Options: nosniff`
 - `Cache-Control: public, max-age=31536000, immutable`
+- `Vary: Accept`
+- 内容协商：仅当请求 `Accept` 显式包含 `image/webp` 且 `q > 0`、源文件扩展名为 `png`/`jpg`/`jpeg` 时，返回懒生成并缓存的 WebP（`Content-Type: image/webp`，有损质量 80，保留透明通道）；未带 `Accept`、`Accept: */*`、`Accept: image/webp;q=0` 等请求始终返回原始文件字节和原始 `Content-Type`。GIF 不转换；已有 `.webp` 文件原样返回。WebP 转换或缓存写入失败时自动回退原文件。
+- 缩略图与 WebP 转换在阻塞线程池执行，总并发上限为 2。
 
 错误响应：
 
@@ -137,6 +141,27 @@ Content-Type: application/json
 | `404 Not Found` | 文件不存在、不是普通文件、路径包含 `..` 或 `ParentDir`/`RootDir`/`Prefix` 非法路径组件 |
 
 `404` 响应为 `text/plain; charset=utf-8`，同样带 `X-Content-Type-Options: nosniff`。
+
+## 读取缩略图
+
+### `GET /thumbnails/*path`
+
+需要 `Authorization: Bearer <token>` 或有效会话 Cookie；`path` 为 `uploads/` 下的相对图片路径。首次访问时解码原图并按需生成 JPEG 缩略图（缩放至最长边 480px，质量 75，透明背景合成白底），缓存到 `data/thumbnails/`，源文件修改时间更新后重新生成。
+
+成功响应 `200 OK`：
+
+- `Content-Type: image/jpeg`
+- `X-Content-Type-Options: nosniff`
+- `Cache-Control: private, max-age=86400`
+- 响应体为 JPEG 字节
+
+错误响应：
+
+| 状态码 | 场景 |
+| --- | --- |
+| `401 Unauthorized` | 未鉴权或 token 错误 |
+| `404 Not Found` | 文件不存在、非普通文件、路径非法/包含 `..`、符号链接或非支持图片扩展名 |
+| `500 Internal Server Error` | 图片解码/缩放/缓存写入失败 |
 
 ## Web 管理界面
 
@@ -159,7 +184,18 @@ Content-Type: application/json
 
 ### `GET /api/images`
 
-需要 `Authorization: Bearer <token>` 或有效会话 Cookie；返回 `uploads/` 下的图片列表（只包含 png/webp/jpg/jpeg/gif 普通文件，忽略符号链接和非图片文件），按修改时间倒序、路径升序排序；`uploads/` 目录不存在时返回空列表。
+需要 `Authorization: Bearer <token>` 或有效会话 Cookie；通过 SQLite 索引返回 `uploads/` 下的图片列表（只包含 png/webp/jpg/jpeg/gif 普通文件，忽略符号链接和非图片文件），按修改时间倒序、路径升序排序；`uploads/` 目录不存在时返回空列表。
+
+查询参数（均可选）：
+
+| 参数 | 说明 |
+| --- | --- |
+| `page` | 页码，从 1 开始，默认 1；小于 1 夹紧为 1 |
+| `page_size` | 每页数量，默认 24，范围 1–100；越界夹紧 |
+| `q` | 路径子串搜索（不区分大小写由 SQLite LIKE 决定，`%`/`_` 按字面量匹配）；空字符串视为未搜索 |
+
+- 带任一 `page`/`page_size`/`q` 参数（非空 `q`）时按分页返回。
+- **不传 `page`、`page_size`、`q`（或 `q` 为空）时保持旧的全量返回兼容**：返回全部图片，响应仍包含 `total`、`page`、`page_size`、`total_pages` 字段。
 
 成功响应 `200 OK`：
 
@@ -169,21 +205,27 @@ Content-Type: application/json
     {
       "path": "2026/12/18/5f0c2a5e-6e0a-4a0d-9c7a-0a0b0c0d0e0f.png",
       "uri": "/uploads/2026/12/18/5f0c2a5e-6e0a-4a0d-9c7a-0a0b0c0d0e0f.png",
+      "thumbnail_uri": "/thumbnails/2026/12/18/5f0c2a5e-6e0a-4a0d-9c7a-0a0b0c0d0e0f.png",
       "size": 12345,
       "modified": 1766000000
     }
-  ]
+  ],
+  "total": 1,
+  "page": 1,
+  "page_size": 24,
+  "total_pages": 1
 }
 ```
 
+- `thumbnail_uri` 为受鉴权保护的缩略图接口路径。
 - `modified` 为文件修改时间（Unix 秒）；无法读取时为 `0`。
-- 错误响应：`401 Unauthorized`（鉴权失败）、`500 Internal Server Error`（扫描目录失败）。
+- 错误响应：`400 Bad Request`（分页参数非法）、`401 Unauthorized`（鉴权失败）、`500 Internal Server Error`（索引查询失败）。
 
 ### `DELETE /api/images/*path`
 
 需要 `Authorization: Bearer <token>` 或有效会话 Cookie（Cookie 会话需 `X-CSRF-Token`）。`path` 为 `uploads/` 下的相对路径（例如 `2026/12/18/xxx.png`），只允许删除受支持的普通图片文件：
 
-- 成功返回 `204 No Content`，并尝试清理空的日期子目录（不删除 `uploads/` 根目录）。
+- 成功返回 `204 No Content`，同时删除 SQLite 索引记录和对应的缩略图/WebP 缓存文件，并尝试清理空的日期子目录（不删除 `uploads/` 根目录）。
 - `404 Not Found`：文件不存在、非图片扩展名、是目录或符号链接，或路径包含 `..` / 非法路径组件。
 - `401 Unauthorized`：鉴权失败。
 - `500 Internal Server Error`：删除文件失败。

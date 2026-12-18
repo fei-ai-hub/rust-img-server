@@ -4,7 +4,7 @@
 
 - Docker Engine + Docker Compose v2
 - 能访问 `ghcr.io/fei-ai-hub/rust-img-server`（GHCR Public，无需登录）
-- 生产数据目录，例如 `/srv/rust-img-server/uploads`（图片）和 `/srv/rust-img-server/data`（账号状态，不能放在公开的 uploads 下），容器内 UID/GID 为 `1000:1000`
+- 生产数据目录，例如 `/srv/rust-img-server/uploads`（图片原文件）和 `/srv/rust-img-server/data`（账号状态 `auth.json`、SQLite 索引 `images.db`、缩略图缓存 `thumbnails/`、WebP 缓存 `webp/`，不能放在公开的 uploads 下），容器内 UID/GID 为 `1000:1000`
 - 可打印 ASCII 的 `UPLOAD_TOKEN`（建议 `openssl rand -hex 32` 生成），或通过 `UPLOAD_TOKEN_FILE` 注入
 
 生产节点**只拉取已发布镜像**，不允许 `git clone`、`docker build`、`docker compose build`、`docker compose up --build` 或调用项目构建脚本。镜像拉取失败（401/403、tag 不存在、架构不匹配、网络失败等）时停止部署并原样报告错误，不得改用本地构建、其他 registry、`latest` 或旧镜像绕过。
@@ -49,6 +49,16 @@ image: ghcr.io/fei-ai-hub/rust-img-server:v1.4.0
 - `UPLOAD_TOKEN_FILE`：从文件读取 token；设置后优先于 `UPLOAD_TOKEN`
 
 token 仅允许可打印 ASCII，缺失、空白或含控制字符时服务启动失败（stderr 报错并退出码 1）。不要把 token 写入镜像、日志或提交到仓库；生产建议使用 Docker Secret 或权限为 600 的文件并通过 `UPLOAD_TOKEN_FILE` 注入。
+
+可选存储路径（相对容器工作目录 `/opt/work`，默认均位于持久化的 `/opt/work/data` bind mount 内）：
+
+| 环境变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `RUST_IMG_SERVER_DB_FILE` | SQLite 元数据索引文件 | `data/images.db` |
+| `RUST_IMG_SERVER_THUMB_DIR` | JPEG 缩略图缓存目录 | `data/thumbnails` |
+| `RUST_IMG_SERVER_WEBP_DIR` | 原图 WebP 缓存目录 | `data/webp` |
+
+生产部署无需修改这三个变量；如覆盖，路径必须位于 `/opt/work/data` 挂载下且对 uid/gid `1000:1000` 可写。
 
 ```dotenv
 # 生成：openssl rand -hex 32
@@ -117,5 +127,8 @@ curl http://127.0.0.1:3000/readyz
 - 上传返回 401：确认客户端使用 `Authorization: Bearer <token>` 且与容器内 token 一致，或浏览器会话 Cookie 是否已登录/过期。
 - 管理界面返回 `403 password_change_required`：当前账号尚未完成首次改密，先设置新密码；返回 403（非改密提示）：检查 Cookie 会话与 `X-CSRF-Token`。
 - 首次改密提示保存失败/500：确认 `/srv/rust-img-server/data` 存在且属主为 `1000:1000` 可写。
+- 启动失败且日志提示 media db / sqlite / 创建目录失败：确认 `/srv/rust-img-server/data` 属主为 `1000:1000` 且可写；数据库损坏时不要静默删除，先停止容器并保留现场，用备份恢复数据目录，或确认可重建索引后删除 `images.db`（启动会扫描 `uploads/` 重新对账，但账号状态 `auth.json` 不在此文件）。
+- 缩略图返回 500：多为原图损坏或无法解码，或 `data/thumbnails` 不可写；检查容器日志中的 `image transform failed` 与磁盘空间。原图请求仍可用；WebP 转换失败会自动回退原图。
+- 缓存占用排查：`du -sh /srv/rust-img-server/data/thumbnails /srv/rust-img-server/data/webp`；缓存随删除原图自动清理，可停机后手工清理这两个缓存目录（会自动重新生成）。
 - 拉取镜像失败：原样报告错误并停止，不要改用本地构建或其他 registry。
 - Compose healthcheck 使用镜像内的 `wget -qO- http://127.0.0.1:3000/readyz`。
