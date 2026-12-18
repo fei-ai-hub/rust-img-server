@@ -1,0 +1,118 @@
+# rust-img-server 部署与运维
+
+## 1. 部署前提
+
+- Docker Engine + Docker Compose v2
+- 能访问 `ghcr.io/fei-ai-hub/rust-img-server`（GHCR Public，无需登录）
+- 生产数据目录，例如 `/srv/rust-img-server/uploads`（容器内 UID/GID 为 `1000:1000`）
+- 可打印 ASCII 的 `UPLOAD_TOKEN`（建议 `openssl rand -hex 32` 生成），或通过 `UPLOAD_TOKEN_FILE` 注入
+
+生产节点**只拉取已发布镜像**，不允许 `git clone`、`docker build`、`docker compose build`、`docker compose up --build` 或调用项目构建脚本。镜像拉取失败（401/403、tag 不存在、架构不匹配、网络失败等）时停止部署并原样报告错误，不得改用本地构建、其他 registry、`latest` 或旧镜像绕过。
+
+## 2. 首次部署
+
+```bash
+# 1. 准备配置
+cp .env.example .env
+chmod 600 .env
+# 编辑 .env：
+#   UPLOAD_TOKEN=<openssl rand -hex 32 生成的 token>
+#   RUST_IMG_SERVER_DATA_DIR=/srv/rust-img-server/uploads
+#   RUST_IMG_SERVER_BIND_ADDR=127.0.0.1
+
+# 2. 准备数据目录（容器内 UID/GID 为 1000:1000）
+sudo mkdir -p /srv/rust-img-server/uploads
+sudo chown 1000:1000 /srv/rust-img-server/uploads
+sudo chmod 755 /srv/rust-img-server/uploads
+
+# 3. 拉取并启动固定版本镜像
+docker compose pull
+docker compose up -d
+docker compose ps
+curl http://127.0.0.1:3000/readyz
+```
+
+镜像 tag 写在 `compose.yaml` 中，例如：
+
+```yaml
+image: ghcr.io/fei-ai-hub/rust-img-server:v1.1.2
+```
+
+不要使用 `latest`，也不要省略 tag。`compose.yaml` 默认只绑定 `127.0.0.1:3000`；公网访问必须前置 Caddy、Nginx 等 TLS 反向代理，并在代理层配置 per-IP 限流与磁盘配额。
+
+## 3. 密钥配置
+
+必填密钥为上传接口 token：
+
+- `UPLOAD_TOKEN`：环境变量直接提供
+- `UPLOAD_TOKEN_FILE`：从文件读取 token；设置后优先于 `UPLOAD_TOKEN`
+
+token 仅允许可打印 ASCII，缺失、空白或含控制字符时服务启动失败（stderr 报错并退出码 1）。不要把 token 写入镜像、日志或提交到仓库；生产建议使用 Docker Secret 或权限为 600 的文件并通过 `UPLOAD_TOKEN_FILE` 注入。
+
+```dotenv
+# 生成：openssl rand -hex 32
+UPLOAD_TOKEN=<token>
+# UPLOAD_TOKEN_FILE=/run/secrets/upload_token
+```
+
+## 4. 升级
+
+```bash
+# 1. 备份数据目录
+sudo tar -C /srv/rust-img-server -czf /srv/rust-img-server/backup-$(date +%Y%m%d-%H%M%S).tar.gz uploads
+
+# 2. 修改 compose.yaml 中的固定 tag，例如 v1.1.2 -> v1.1.3
+# 3. 拉取并重建
+docker compose pull
+docker compose up -d
+
+# 4. 验证
+docker compose ps
+curl http://127.0.0.1:3000/readyz
+docker compose logs --tail=100 rust-img-server
+```
+
+升级只允许修改固定 tag，然后 `pull` + `up -d`，不得在部署节点重新构建。升级默认保留上传目录内容，不得清空或重建。
+
+## 5. 回滚
+
+1. 把 `compose.yaml` 中的镜像 tag 改回上一个固定版本。
+2. `docker compose pull && docker compose up -d`。
+3. 如数据有问题，停止容器并用升级前备份恢复数据目录，再启动旧版本。
+4. 检查 `/readyz`、日志和一次上传/读取链路。
+
+已发布 tag 不可移动、删除或重打；发布错误时发下一个 PATCH 版本。
+
+## 6. 备份与恢复
+
+数据目录是纯 bind mount，直接对宿主机目录操作，不需要 `docker volume` 导出。
+
+```bash
+# 备份（建议先停止写入）
+docker compose stop rust-img-server
+sudo tar -C /srv/rust-img-server -czf /srv/rust-img-server/backup-$(date +%Y%m%d-%H%M%S).tar.gz uploads
+docker compose start rust-img-server
+
+# 恢复
+docker compose stop rust-img-server
+sudo rm -rf /srv/rust-img-server/uploads
+sudo tar -C /srv/rust-img-server -xzf /srv/rust-img-server/backup-YYYYmmdd-HHMMSS.tar.gz
+sudo chown -R 1000:1000 /srv/rust-img-server/uploads
+docker compose start rust-img-server
+```
+
+恢复后验证 `/readyz` 和一次上传/读取测试。
+
+## 7. 健康检查与排障
+
+```bash
+docker compose logs -f --tail=100 rust-img-server
+curl http://127.0.0.1:3000/healthz
+curl http://127.0.0.1:3000/readyz
+```
+
+- 容器启动失败：确认 `.env` 中 `UPLOAD_TOKEN` 或 `UPLOAD_TOKEN_FILE` 已设置且为可打印 ASCII。
+- 上传返回 500：确认宿主机上传目录属主为 `1000:1000` 且可写。
+- 上传返回 401：确认客户端使用 `Authorization: Bearer <token>` 且与容器内 token 一致。
+- 拉取镜像失败：原样报告错误并停止，不要改用本地构建或其他 registry。
+- Compose healthcheck 使用镜像内的 `wget -qO- http://127.0.0.1:3000/readyz`。

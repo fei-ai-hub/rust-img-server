@@ -1,0 +1,91 @@
+# rust-img-server API
+
+基础地址示例：`http://127.0.0.1:3000`
+
+## 鉴权
+
+- `POST /upload` 需要请求头 `Authorization: Bearer <UPLOAD_TOKEN>`。
+- token 缺失、格式错误或不匹配返回 `401 Unauthorized`，响应带 `WWW-Authenticate: Bearer`。
+- `GET /uploads/*path`、`GET /healthz`、`GET /readyz` 无需鉴权。
+
+## 健康检查
+
+### `GET /healthz`
+
+无需鉴权，表示进程存活。
+
+```json
+{"status":"ok"}
+```
+
+### `GET /readyz`
+
+无需鉴权，返回就绪状态（Compose healthcheck 使用）。
+
+```json
+{"status":"ready"}
+```
+
+## 上传图片
+
+### `POST /upload`
+
+请求头：
+
+```http
+Authorization: Bearer <token>
+Content-Type: application/json
+```
+
+请求体：
+
+```json
+{
+  "base64_img": "data:image/png;base64,iVBORw0KGgo="
+}
+```
+
+- `base64_img` 必须是 `data:image/<type>;base64,<data>` 形式，支持 `png`、`webp`、`jpg`、`jpeg`、`gif`。
+- 请求体（含 base64 编码开销）上限 10 MiB；解码后的图片上限 7 MiB。
+- 上传请求并发上限 8；满载时最多排队 2 秒，仍无空位返回 `429`。
+- 服务端使用本地时区生成 `YYYY/MM/DD` 目录，统一以 `/` 分隔，文件名使用随机 UUID。
+
+成功响应 `200 OK`：
+
+```json
+{
+  "uri": "/uploads/2026/12/18/5f0c2a5e-6e0a-4a0d-9c7a-0a0b0c0d0e0f.png"
+}
+```
+
+错误响应：
+
+| 状态码 | 场景 |
+| --- | --- |
+| `400 Bad Request` | JSON 非法、缺少 `base64_img`、data URL 格式非法、base64 解码失败、图片类型不支持 |
+| `401 Unauthorized` | 未提供 token、非 `Bearer` 方案或 token 不匹配（带 `WWW-Authenticate: Bearer`） |
+| `408 Request Timeout` | 上传请求体读取超过 30 秒 |
+| `413 Payload Too Large` | 请求体超过 10 MiB 或解码后图片超过 7 MiB |
+| `429 Too Many Requests` | 并发上传已满且排队 2 秒仍无空闲（带 `Retry-After: 1`） |
+| `500 Internal Server Error` | 创建上传目录或写入文件失败 |
+
+## 读取图片
+
+### `GET /uploads/*path`
+
+公开接口，无需鉴权。`path` 相对于服务端 `uploads/` 目录。
+
+成功响应 `200 OK`：
+
+- 响应体为文件流，带 `Content-Length`
+- `Content-Type` 按扩展名映射：`png` → `image/png`，`webp` → `image/webp`，`jpg`/`jpeg` → `image/jpeg`，`gif` → `image/gif`，其他 → `application/octet-stream`
+- `X-Content-Type-Options: nosniff`
+- `Cache-Control: public, max-age=31536000, immutable`
+
+错误响应：
+
+| 状态码 | 场景 |
+| --- | --- |
+| `404 Not Found` | 文件不存在、不是普通文件、路径包含 `..` 或 `ParentDir`/`RootDir`/`Prefix` 非法路径组件 |
+
+`404` 响应为 `text/plain; charset=utf-8`，同样带 `X-Content-Type-Options: nosniff`。

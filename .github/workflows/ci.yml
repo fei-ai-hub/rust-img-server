@@ -1,9 +1,9 @@
-name: CI
+name: ci
 
 on:
   push:
     branches:
-      - '**'
+      - main
   pull_request:
 
 permissions:
@@ -18,23 +18,18 @@ env:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-22.04
-          - ubuntu-22.04-arm
+    name: test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
 
       - name: Install Rust toolchain
         run: |
-          curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           . "$HOME/.cargo/env"
           rustc --version
+          cargo --version
           rustup component add clippy rustfmt
 
       - name: Check formatting
@@ -55,7 +50,7 @@ jobs:
       - name: Release build
         run: |
           . "$HOME/.cargo/env"
-          cargo build --release
+          cargo build --release --locked
 
       - name: Smoke test
         run: |
@@ -72,6 +67,10 @@ jobs:
             sleep 0.5
           done
           [ "$code" = "404" ] || { echo "server did not become ready (last code: $code)"; exit 1; }
+
+          # 健康检查不要求鉴权
+          curl -fsS http://127.0.0.1:3000/healthz | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:3000/readyz | grep -q '"status":"ready"'
 
           # 未带 token 的上传必须 401
           code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/upload \
@@ -113,3 +112,28 @@ jobs:
           [ "$code" = "413" ] || { echo "expected 413 for oversized body, got $code"; exit 1; }
 
           echo "smoke test passed"
+
+  docker-build:
+    name: docker-build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Build image
+        run: docker build -f Dockerfile -t rust-img-server:ci .
+
+      - name: Smoke test image
+        run: |
+          set -euo pipefail
+          docker run -d --name rust-img-server-ci \
+            -e UPLOAD_TOKEN=secret \
+            -p 3000:3000 \
+            rust-img-server:ci
+          trap 'docker rm -f rust-img-server-ci >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/readyz >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:3000/readyz | grep -q '"status":"ready"'
+          curl -fsS http://127.0.0.1:3000/healthz | grep -q '"status":"ok"'

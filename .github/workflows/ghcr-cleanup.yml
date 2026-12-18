@@ -25,7 +25,7 @@ jobs:
       - name: Delete old untagged GHCR versions
         uses: snok/container-retention-policy@v3.1.0
         with:
-          account: user
+          account: fei-ai-hub
           token: ${{ secrets.GHCR_CLEANUP_TOKEN || secrets.GITHUB_TOKEN }}
           image-names: rust-img-server
           tag-selection: untagged

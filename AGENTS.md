@@ -1,0 +1,65 @@
+# rust-img-server 项目 AI 协作约定
+
+本文件补充组织规约，优先级低于 `fei-ai-hub/ai-develop` 中的组织级约定。
+
+## 会话启动
+
+- 每次新会话或新任务开始时执行 `/home/xpf/.config/opencode/sync-skills.sh`，同步组织技能和文档；同步失败必须报告，不得静默跳过。
+- 同步后对照组织 `docs/*.md` 检查项目合规性；发现不符合项必须明确报告并按规约修正/对齐，不得静默忽略。
+- 修改共享技能仓库 `fei-ai-hub/ai-develop` 前必须取得用户明确确认。
+
+## 项目概览
+
+- 仓库：`fei-ai-hub/rust-img-server`，默认分支 `main`。
+- 单文件 Rust 服务：`src/main.rs`（Rust 2021，axum 0.3）。测试写在文件内 `#[cfg(test)] mod tests`。
+- 版本：`v1.1.2`。版本号来源为 `Cargo.toml`，发布前必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md` 保持一致并用 `scripts/check_release_version.py` 校验。
+- 文档：`README.md`、`docs/design.md`、`docs/api.md`、`docs/operations.md`、`RELEASING.md`。
+- 工具链固定为 `rust-toolchain.toml` 的 `1.99.0`，`Cargo.lock` 必须提交。
+
+## 开发命令
+
+```bash
+make check          # cargo fmt --check + clippy -D warnings + cargo test
+make test           # cargo test --bin img-server
+make build          # cargo build --release --locked --bin img-server
+cargo fmt --check
+cargo clippy --bin img-server -- -D warnings
+cargo test --bin img-server
+```
+
+- 本地运行必须在仓库根目录，`uploads/` 相对当前目录生成；启动必须提供 `UPLOAD_TOKEN` 或 `UPLOAD_TOKEN_FILE`。
+- 修复 bug 时先补能复现问题的测试。
+- 不提交 `.env`、`uploads/`、`data/`、`target/` 或测试产物。
+
+## 安全约定
+
+- `POST /upload` 由 `UploadAuth` 提取器保护，使用常量时间 token 比较；缺失/错误 token 返回 `401` 并带 `WWW-Authenticate: Bearer`。
+- `GET /uploads/*path`、`/healthz`、`/readyz` 公开；不要把敏感文件放入 `uploads/`。
+- 请求路径上禁止 `unwrap/expect`；畸形输入返回 4xx，建目录/写文件失败返回 500。
+- 保持上传上限：body ≤ 10 MiB、图片 ≤ 7 MiB、并发 ≤ 8、排队超时 2 秒（429）、body 读取超时 30 秒（408）。
+- 路径包含 `..` 或非法组件必须拒绝，避免路径穿越。
+- token 不得出现在日志、错误响应、测试输出或镜像层中；生产支持 `UPLOAD_TOKEN_FILE` 注入。
+
+## 部署红线
+
+- 生产部署只使用 `compose.yaml`，镜像必须是 `ghcr.io/fei-ai-hub/rust-img-server:vX.Y.Z`。
+- 部署节点只执行 `docker compose pull && docker compose up -d`。禁止 `git clone`、`docker build`、`docker compose build`、`--build` 或项目构建脚本。
+- 本地开发使用 `compose.dev.yaml` 或 `make up`，不得把 `build:` 加回生产 `compose.yaml`。
+- 持久化上传目录必须 bind mount 到宿主机固定目录，默认 `/srv/rust-img-server/uploads`，通过 `RUST_IMG_SERVER_DATA_DIR` 覆盖。禁止命名卷和匿名卷。
+- 容器以 uid/gid `1000:1000` 非 root 运行，根文件系统只读，`/tmp` 使用 tmpfs，数据目录属主必须为 `1000:1000`。
+- 升级只修改 `compose.yaml` 中的固定 tag，然后重新 `pull` + `up -d`；镜像拉取失败时停止并原样报告错误，不得本地构建或换其他 registry/latest 兜底。
+- 默认只绑定 `127.0.0.1`；公网访问必须前置 TLS 反向代理，per-IP 限流和磁盘配额在代理层配置。
+
+## 发布约定
+
+- 发布遵循组织 `release-conventions.md`；默认分支 push/PR 运行 CI（`test`、`docker-build`）；本项目显式启用 `:main` 开发镜像，由 `.github/workflows/main-image.yml` 调用组织 reusable workflow 发布，不视为生产 Release。
+- 稳定版采用 tag 驱动：收到用户/维护者明确发布指令后，先提交并推送版本号变更到 `main`，等待该提交 CI 通过，再创建 annotated tag `vX.Y.Z` 并推送。tag push（或对已有 tag 手动 `workflow_dispatch --ref vX.Y.Z`）触发 `.github/workflows/release.yml`，校验 tag 存在且为稳定版 annotated tag、指向 `main` 提交、版本声明与 tag 一致、该提交 `ci.yml` push 运行中 `test`/`docker-build` 全部成功（未完成时最多等待 30 分钟）后，幂等确保非 draft、非 prerelease 的 GitHub Release 存在，并以 tag ref 调用组织 reusable workflow 发布 `vX.Y.Z` + `latest` 多架构镜像并校验 package Public。
+- **禁止自动发布 Release**：未收到用户/维护者明确发布指令前，不得创建或推送 `vX.Y.Z` tag，不得创建或发布 GitHub Release，也不得自动执行发布版本号升级提交；完成开发/修复后应停在默认分支并等待指令。
+- 发布统一使用 `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，不要重复实现 GHCR 登录、多架构构建和 package 可见性校验；镜像库 `ghcr.io/fei-ai-hub/rust-img-server`（GHCR Public）。
+- 已发布 tag 不可移动、删除或重打；发布错误时发下一个 PATCH。Release notes 格式按组织模板：标题 `rust-img-server vX.Y.Z`、分类小节、上一 tag 到当前 tag 全部 commit（7 位短 SHA）、compare 链接和镜像地址。
+- 发布后匿名拉取验证：`DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/rust-img-server:vX.Y.Z`。
+
+## 现有取舍
+
+- 服务只做上传大小/并发限制与 token 鉴权；per-IP 速率限制和磁盘配额在反向代理层配置。
+- 尚未实现 Prometheus `/metrics` 和结构化 JSON 日志；当前使用 `env_logger`/stdout 日志与 `/healthz`、`/readyz`。

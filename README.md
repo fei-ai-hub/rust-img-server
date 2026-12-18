@@ -1,20 +1,31 @@
 # rust-img-server
 
-[![CI](https://github.com/feilewu/rust-img-server/actions/workflows/ci.yml/badge.svg)](https://github.com/feilewu/rust-img-server/actions/workflows/ci.yml)
+[![CI](https://github.com/fei-ai-hub/rust-img-server/actions/workflows/ci.yml/badge.svg)](https://github.com/fei-ai-hub/rust-img-server/actions/workflows/ci.yml)
 
-push 到任意分支会自动跑格式检查、clippy、单元测试和二进制冒烟（amd64 + arm64）。
-`main` 上的相关改动会自动发布 `main` 镜像到 GHCR；稳定版 tag 会同时发布到 Docker Hub 和 GHCR。
-发布步骤见 [RELEASING.md](RELEASING.md)。
+当前版本：`v1.1.2`。
 
+一个单文件 Rust/axum 图片上传与读取服务：`POST /upload` 校验 token 后接收 base64 图片并落盘，`GET /uploads/*path` 公开流式返回图片。
 
-## 环境变量
+- 接口参考：[docs/api.md](docs/api.md)
+- 设计说明：[docs/design.md](docs/design.md)
+- 部署运维：[docs/operations.md](docs/operations.md)
+- 发布流程：[RELEASING.md](RELEASING.md)
 
-- `UPLOAD_TOKEN`：上传接口鉴权 token。服务启动时必须提供，否则启动失败。
-  客户端调用 `POST /upload` 时需携带请求头 `Authorization: Bearer <token>`；
-  token 缺失或不正确时返回 `401 Unauthorized`。token 必须是可打印 ASCII，否则启动失败。
-- 读取接口 `GET /uploads/*path` 无需鉴权，可直接访问；响应按扩展名返回
-  `Content-Type`（png/webp/jpg/jpeg/gif），并带 `X-Content-Type-Options: nosniff`。
+## 配置
 
+| 变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `UPLOAD_TOKEN` | 上传接口鉴权 token，必填；仅允许可打印 ASCII，缺失/空白时启动失败 | 无 |
+| `UPLOAD_TOKEN_FILE` | 从文件读取上传 token；设置后优先于 `UPLOAD_TOKEN` | 无 |
+| `RUST_IMG_SERVER_BIND_ADDR` | Compose 宿主机监听地址 | `127.0.0.1` |
+| `RUST_IMG_SERVER_PORT` | Compose 宿主机端口 | `3000` |
+| `RUST_IMG_SERVER_DATA_DIR` | 宿主机上传数据目录（bind mount 到容器 `/opt/work/uploads`） | `./uploads` |
+| `RUST_IMG_SERVER_MEM_LIMIT` | Compose 内存限制 | `1g` |
+| `RUST_IMG_SERVER_CPUS` | Compose CPU 限制 | `2.0` |
+
+`POST /upload` 使用 `Authorization: Bearer <token>`；`GET /uploads/*path`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
+
+> 上传接口只限制请求大小和并发；per-IP 速率限制、磁盘配额和请求总超时建议放在 TLS 反向代理层配置。公网部署不要把 3000 端口直接暴露到公网。
 
 ## 上传限制
 
@@ -23,55 +34,71 @@ push 到任意分支会自动跑格式检查、clippy、单元测试和二进制
 - 同时处理的上传请求 ≤ **8** 个；超过时最多排队 2 秒，仍无空闲返回 `429 Too Many Requests`（带 `Retry-After: 1`）
 - 上传 body 读取超过 **30 秒**返回 `408 Request Timeout`
 - 超限返回 `413 Payload Too Large`，不会落盘
+- 支持类型：png / webp / jpg / jpeg / gif
 
-## 生产部署
+## 快速开始（Docker Compose + GHCR）
 
-- `UPLOAD_TOKEN` 通过 `Authorization` 头传输，公网部署应放在 TLS 反向代理后，不要把 3000 端口直接暴露到公网。
-- 服务只限制上传大小/并发；per-IP 速率限制、磁盘配额和请求总超时建议在反向代理层配置。
+生产部署只拉取已发布镜像，不在部署节点构建源码。默认仅监听 `127.0.0.1:3000`；公网访问必须前置 Caddy、Nginx 等 TLS 反向代理。
 
-
-## docker 部署
-
-镜像为多架构 manifest（`linux/amd64` + `linux/arm64`），`docker pull` 会按宿主机架构自动选择；
-`v1.1.0` 及更早的镜像只有 amd64。
-
-镜像内以 uid `1000` 运行（见 `DockerFile` 的 `user 1000`）。挂载的 `uploads` 目录需要 uid 1000 可写：
+镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/rust-img-server:v1.1.2`，不要使用 `latest` 或省略 tag。
 
 ```bash
-mkdir -p uploads
-sudo chown -R 1000:1000 uploads
+cp .env.example .env
+chmod 600 .env
+# 编辑 .env：
+#   UPLOAD_TOKEN=<openssl rand -hex 32 生成的 token>
+#   RUST_IMG_SERVER_DATA_DIR=/srv/rust-img-server/uploads
 
-docker run -d --name img-server \
-    -e UPLOAD_TOKEN=your-secret-token \
-    -v ${PWD}/uploads:/opt/work/uploads \
-    -p 3000:3000 \
-    pfxuresources/img-server:v1.1.2
+# 数据目录属主匹配容器内 UID/GID 1000:1000
+sudo mkdir -p /srv/rust-img-server/uploads
+sudo chown 1000:1000 /srv/rust-img-server/uploads
+sudo chmod 755 /srv/rust-img-server/uploads
+
+docker compose pull
+docker compose up -d
+docker compose ps
+curl http://127.0.0.1:3000/readyz
 ```
 
-- 不要用 `-u` 覆盖容器用户，否则与 `DockerFile` 的 uid `1000` 不一致，挂载目录会写不进去。
-- 镜像由 CI（`.github/workflows/build-and-push-image-ubuntu.yml`）构建，并同时推送到：
-  - Docker Hub：`pfxuresources/img-server`
-  - GHCR：`ghcr.io/feilewu/rust-img-server`
-- 发布通道：
-  - push `main`（源码/构建文件变化）→ 只推 GHCR 的 `main`
-  - push `v*` tag → 同时推 Docker Hub 和 GHCR 的 `vX.Y.Z`
-  - 两个通道都只产出多架构 manifest；Docker Hub 只保留稳定版 tag，不会积累 main 构建。
-- 生产部署请固定 `vX.Y.Z` 或镜像 digest（`repo@sha256:...`），不要用会移动的 `main`；每次发布会在 Actions summary 里输出 GHCR/Docker Hub 的 digest。
-- GHCR 首次推送的 package 默认是 private；如需匿名拉取，在 GitHub Packages 设置里把该 package 改为 public。
-- GHCR 旧版本由 `.github/workflows/ghcr-cleanup.yml` 每周清理一次（默认删除 30 天前的 untagged 版本，保留 `main` 和 `v*`）；也可在 Actions 页面手动触发并选择 dry-run。
-- Actions 页面仍可手动触发发布 workflow（无输入，仅 main / v* tag），仅用于按当前 ref 重新发布，不产生版本号。
-- 稳定版发布用 `cargo-release` 一条命令完成，详见 [RELEASING.md](RELEASING.md)。
+升级时只修改 `compose.yaml` 中的固定 tag，然后执行 `docker compose pull && docker compose up -d`；详细升级、回滚、备份步骤见 [docs/operations.md](docs/operations.md)。
 
-### 本地构建镜像
+## 本地开发与测试
 
-`DockerFile` 只 `COPY` 预编译二进制，所以先在当前机器编译（在 ARM 机器上执行会直接得到 arm64 二进制）：
+工具链版本固定在 `rust-toolchain.toml`（`1.99.0`），`Cargo.lock` 已提交。
 
 ```bash
+cargo fmt --check
+cargo clippy --bin img-server -- -D warnings
+cargo test --bin img-server
 cargo build --release
-docker build -f DockerFile -t pfxuresources/img-server:dev .
-docker run -d --name img-server-dev \
-    -e UPLOAD_TOKEN=your-secret-token \
-    -v ${PWD}/uploads:/opt/work/uploads \
-    -p 3000:3000 \
-    pfxuresources/img-server:dev
+
+# 或使用 Makefile
+make check
 ```
+
+本地运行（需在仓库根目录，`uploads/` 相对当前目录生成）：
+
+```bash
+UPLOAD_TOKEN=secret cargo run --bin img-server
+```
+
+本地构建镜像使用 `compose.dev.yaml` 覆盖文件（生产 `compose.yaml` 不含 `build:`）：
+
+```bash
+make docker-build
+# 或
+docker compose -f compose.yaml -f compose.dev.yaml up -d --build
+```
+
+## 镜像与发布
+
+- 镜像库：`ghcr.io/fei-ai-hub/rust-img-server`（GHCR，Public，多架构 `linux/amd64` + `linux/arm64`）
+- 日常开发：push `main` 且涉及源码/构建文件时，通过组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/rust-img-server:main` 开发镜像；生产部署不要使用 `main`。
+- 稳定版发布：采用 tag 驱动流程。维护者在收到明确发布指令后提交版本号变更并推送 `main`，等待 CI 通过后创建 annotated tag `vX.Y.Z` 并推送；`.github/workflows/release.yml` 校验 tag、版本声明和默认分支 CI 后创建 GitHub Release，并通过组织 reusable workflow 发布 `ghcr.io/fei-ai-hub/rust-img-server:vX.Y.Z` + `latest`。
+- 发布后可在未登录 GHCR 的环境验证匿名拉取：
+
+```bash
+DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/rust-img-server:vX.Y.Z
+```
+
+详细步骤和检查项见 [RELEASING.md](RELEASING.md)。

@@ -7,23 +7,25 @@ description: Build, run, test, and smoke-test rust-img-server — a single-file 
 
 ## 工程形态
 
+- 仓库：`fei-ai-hub/rust-img-server`，默认分支 `main`。
 - 单 binary：`src/main.rs` 一个文件，Rust 2021，测试写在文件内 `#[cfg(test)] mod tests`。
 - 依赖刻意偏旧：`axum 0.3`、`hyper 0.14`、`base64 0.13`、`uuid 0.8`、`tokio 1`。
 - 工具链由 `rust-toolchain.toml` 固定（当前 1.99.0），CI 用 rustup 按它安装。
-- 启动即要求 `UPLOAD_TOKEN`，缺失/空白直接 stderr 报错并 `exit(1)`。
+- 启动要求 `UPLOAD_TOKEN` 或 `UPLOAD_TOKEN_FILE`（文件优先），缺失/空白/非可打印 ASCII 直接 stderr 报错并 `exit(1)`。
+- 版本号来源为 `Cargo.toml`，当前版本 `v1.1.2`；改动版本声明时同步更新 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md`，并运行 `python3 scripts/check_release_version.py --version vX.Y.Z`。
 
 ## 常用命令
 
 ```bash
 cargo build
-cargo test --bin img-server                    # 项目约定的测试入口（基线 41 个用例全绿）
-cargo clippy --bin img-server -- -D warnings   # 已清零，作为硬性门禁
-cargo fmt --check                              # 已通过
-cargo build --release
+cargo test --bin img-server                    # 项目约定的测试入口
+cargo clippy --bin img-server -- -D warnings   # 硬性门禁
+cargo fmt --check
+cargo build --release --locked
+make check                                     # fmt + clippy + test
 ```
 
-> 基线现状（2026-12-12，Rust 1.99.0）：41 tests、`cargo fmt --check`、`clippy -D warnings` 全绿。
-> 提交前这三项都应通过；不要再退回「基线本来就不干净」的旧状态。
+> 提交前这三项都应通过；不要退回「基线本来就不干净」的旧状态。
 
 本地运行（必须在仓库根目录，`uploads/` 相对当前目录生成）：
 
@@ -38,6 +40,7 @@ UPLOAD_TOKEN=secret cargo run --bin img-server
   `{"base64_img":"data:image/png;base64,..."}`
   支持 png / webp / jpg / jpeg / gif；写 `uploads/YYYY/MM/DD/<uuid>.<ext>`，返回 `{"uri":"/uploads/..."}`。
 - `GET /uploads/*path` 公开、无鉴权，从工作目录下的 `uploads/` 读取；流式返回，按扩展名设置 `Content-Type` 并带 `X-Content-Type-Options: nosniff`。
+- `GET /healthz`、`GET /readyz` 公开，返回 `{"status":"ok"}` / `{"status":"ready"}`，Compose healthcheck 使用 `/readyz`。
 - 失败语义：未带/错 token → `401`（带 `WWW-Authenticate: Bearer`）；JSON 非法或类型不支持 → `400`；请求体超 10 MiB 或图片超 7 MiB → `413`；上传 body 读取超 30 秒 → `408`；上传并发已满且排队 2 秒 → `429`（带 `Retry-After: 1`）。
 
 冒烟测试：
@@ -50,6 +53,8 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:3000/upload \
 curl -s -X POST http://127.0.0.1:3000/upload \
   -H 'authorization: Bearer secret' -H 'content-type: application/json' \
   -d '{"base64_img":"data:image/png;base64,iVBORw0KGgo="}'        # 期望 {"uri":"/uploads/..."}
+
+curl -fsS http://127.0.0.1:3000/readyz                            # 期望 {"status":"ready"}
 ```
 
 ## 改动时注意
@@ -61,17 +66,17 @@ curl -s -X POST http://127.0.0.1:3000/upload \
 - 上传 body 读取由 `read_limited` 包了 30 秒超时（`MAX_UPLOAD_READ_TIME`），超时返回 `408`；不要在超时路径上手动释放许可，permit 随 future drop 自动释放。
 - 上传并发：`MAX_CONCURRENT_UPLOADS = 8`，许可由 `UploadPermit` 提取器在 body 读取前获取，`main` 里通过 `UploadLimiter` extension 注入；没有许可时 2 秒后返回 429。
 - 日期目录用服务器本地时区（`Local::now()`），统一把 `-` 换成 `/`；`Path` 在 Linux/Windows/macOS 都接受 `/`，URI 也直接复用同一字符串，不再需要 `is_linux()`。
-- `uploads/` 已在 `.gitignore`，不要提交测试产物。
+- `uploads/`、`target/`、`.env` 已在 `.gitignore`，不要提交测试产物或密钥。
 
 ## 收尾验证
 
 1. `cargo test --bin img-server` 全绿；
 2. `cargo clippy --bin img-server -- -D warnings` 无输出；
 3. `cargo fmt --check` 通过；
-4. `cargo build`（或 `--release`，看是否动到部署）；
+4. `cargo build`（或 `--release --locked`，看是否动到部署）；
 5. 改了路由/鉴权就跑上面的 curl 冒烟；
 6. 需要出镜像时转 `img-server-release` skill。
 
-CI（`.github/workflows/ci.yml`）在 push 时会在 amd64、arm64 两个 runner 上跑 1–5，push 后可在 Actions 里确认。
+CI（`.github/workflows/ci.yml`）在 push 到 `main` / PR 时运行 `test`（fmt、clippy、单元测试、release 构建、二进制冒烟）和 `docker-build`（构建镜像并冒烟 `/healthz`、`/readyz`）。
 
-`main` 上涉及源码/构建文件的 push 还会由 `.github/workflows/build-and-push-image-ubuntu.yml` 自动发布 GHCR 的 `main` 镜像（不推 Docker Hub，也不创建 `sha-*`）；稳定版 tag 同时推 Docker Hub + GHCR。发布步骤见仓库根目录 `RELEASING.md`，或转 `img-server-release` skill。
+`main` 上涉及源码/构建文件的 push 还会由 `.github/workflows/main-image.yml` 调用组织 reusable workflow 自动发布 GHCR 的 `main` 镜像（不推送到其他镜像库，也不创建 `sha-*`）；稳定版由 tag 驱动的 `release.yml` 创建 GitHub Release 并发布 GHCR 的 `vX.Y.Z` + `latest`。发布步骤见仓库根目录 `RELEASING.md`，或转 `img-server-release` skill。

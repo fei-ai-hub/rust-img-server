@@ -1,0 +1,39 @@
+name: rust-img-server
+
+services:
+  rust-img-server:
+    image: ghcr.io/fei-ai-hub/rust-img-server:v1.1.2
+    container_name: rust-img-server
+    restart: unless-stopped
+    init: true
+    ports:
+      # 默认只绑定本机；公网访问请在前面放 TLS 反向代理。
+      - "${RUST_IMG_SERVER_BIND_ADDR:-127.0.0.1}:${RUST_IMG_SERVER_PORT:-3000}:3000"
+    environment:
+      UPLOAD_TOKEN: "${UPLOAD_TOKEN:-}"
+      UPLOAD_TOKEN_FILE: "${UPLOAD_TOKEN_FILE:-}"
+    volumes:
+      # 持久化数据直接 bind mount 到宿主机目录，禁止命名卷。
+      - "${RUST_IMG_SERVER_DATA_DIR:-./uploads}:/opt/work/uploads"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 512
+    mem_limit: "${RUST_IMG_SERVER_MEM_LIMIT:-1g}"
+    cpus: "${RUST_IMG_SERVER_CPUS:-2.0}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/readyz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

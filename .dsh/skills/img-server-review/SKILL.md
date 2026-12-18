@@ -11,8 +11,8 @@ description: Review checklist for rust-img-server changes — auth boundary, pat
 
 - `POST /upload` 是否仍由 `UploadAuth` 提取器保护？新增的写接口是否也挂了鉴权？
 - token 比较是否保持常量时间；日志、错误响应、返回体里不得出现 token。
-- `GET /uploads/*path` 设计上公开，不要误加鉴权；但也别把敏感文件放进 `uploads/`。
-- `UPLOAD_TOKEN` 仍是启动 fail-fast 吗？空白 token 应拒绝。
+- `GET /uploads/*path`、`/healthz`、`/readyz` 设计上公开，不要误加鉴权；但也别把敏感文件放进 `uploads/`。
+- `UPLOAD_TOKEN` / `UPLOAD_TOKEN_FILE` 仍是启动 fail-fast 吗？空白 token 应拒绝。
 
 ## 2. 路径与文件
 
@@ -34,17 +34,19 @@ description: Review checklist for rust-img-server changes — auth boundary, pat
 
 - 鉴权相关测试不得触碰文件系统；路由级用 `tower::ServiceExt::oneshot`。
 - 测试放在 `src/main.rs` 的 `#[cfg(test)] mod tests`，入口 `cargo test --bin img-server`。
-- 修 bug 时先补失败用例；改了 401 行为要覆盖 `WWW-Authenticate`。
+- 修 bug 时先补失败用例；改了 401 行为要覆盖 `WWW-Authenticate`；健康检查、token 文件加载等功能保持测试覆盖。
 
 ## 6. 部署一致性
 
-- 版本号：`Cargo.toml` 应与最近稳定 tag 对齐（由 `cargo-release` 保证）；main 自动发布的 GHCR `main` 不要求 bump 版本号。README 镜像示例由 `cargo-release` 的 `pre-release-replacements` 自动更新。
-- 发布目标：main push 只推 GHCR `main`（无 `sha-*`）；`v*` tag 才推 Docker Hub + GHCR。GHCR 旧 untagged 版本由 `ghcr-cleanup.yml` 定期清理。
-- 部署以 `DockerFile` 为准：容器内 uid `1000`，README 不再用 `-u` 覆盖；`uploads` 卷需 uid 1000 可写。
+- 版本号：`Cargo.toml` 应与最近稳定 tag 对齐，并与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md` 保持一致；用 `python3 scripts/check_release_version.py --version vX.Y.Z` 复核。main 自动发布的 GHCR `main` 不要求 bump 版本号。
+- 发布目标：main push 通过 `.github/workflows/main-image.yml` 调用组织 reusable workflow 只推 GHCR `main`（无 `sha-*`）；`v*` tag 由 `.github/workflows/release.yml` 校验版本声明/CI 后创建 GitHub Release 并调用组织 reusable workflow 推 GHCR `vX.Y.Z` + `latest`。GHCR 旧 untagged 版本由 `ghcr-cleanup.yml` 定期清理。
+- `compose.yaml` 必须固定 `ghcr.io/fei-ai-hub/rust-img-server:vX.Y.Z`，不含 `build:` 段和顶层 `volumes:`，数据 bind mount 到宿主机目录；默认只绑定 `127.0.0.1`。
+- 部署以 `Dockerfile` 为准：多阶段构建、基础镜像固定 tag、容器内 uid/gid `1000:1000` 非 root；`uploads` 目录需 `chown -R 1000:1000 uploads`。
 - 新依赖是否会破坏旧工具链（`rust-toolchain.toml` 固定版本）或 CI（ubuntu-22.04）。
 
 ## 7. 约定
 
 - 保持单文件结构，除非明确要拆模块。
-- 提交信息沿用 `feat:` / `test:` / `docs:`（中文描述）。
+- 提交信息沿用 Conventional Commits（`feat:` / `fix:` / `docs:` / `ci:` / `chore:`，中文描述）。
 - 非平凡改动先写 `docs/superpowers/specs/` 设计，再写 `docs/superpowers/plans/` 计划，按 TDD 步骤执行。
+- 未经用户/维护者明确发布指令，不得创建/推送 `vX.Y.Z` tag 或 GitHub Release。

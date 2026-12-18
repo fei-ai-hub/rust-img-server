@@ -53,8 +53,26 @@ fn validate_token(raw: Option<String>) -> Result<TokenConfig, &'static str> {
     }
 }
 
-fn load_token() -> Result<TokenConfig, &'static str> {
-    validate_token(std::env::var("UPLOAD_TOKEN").ok())
+fn load_token_from(
+    env_token: Option<String>,
+    file_path: Option<String>,
+) -> Result<TokenConfig, String> {
+    if let Some(path) = file_path {
+        let path = path.trim();
+        if !path.is_empty() {
+            let contents = std::fs::read_to_string(path)
+                .map_err(|error| format!("failed to read UPLOAD_TOKEN_FILE {}: {}", path, error))?;
+            return validate_token(Some(contents)).map_err(str::to_string);
+        }
+    }
+    validate_token(env_token).map_err(str::to_string)
+}
+
+fn load_token() -> Result<TokenConfig, String> {
+    load_token_from(
+        std::env::var("UPLOAD_TOKEN").ok(),
+        std::env::var("UPLOAD_TOKEN_FILE").ok(),
+    )
 }
 
 struct Unauthorized;
@@ -422,6 +440,14 @@ fn get_img_type(base64_img: &str) -> Result<String, String> {
     }
 }
 
+async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn readyz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ready" }))
+}
+
 #[tokio::main]
 async fn main() {
     env_logger::init();
@@ -435,6 +461,8 @@ async fn main() {
     };
 
     let app = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/upload", post(upload))
         .route("/uploads/*path", get(serve_image))
         .layer(AddExtensionLayer::new(token))
@@ -580,12 +608,84 @@ mod tests {
 
     fn app_with_token_and_limiter(token: &str, limiter: UploadLimiter) -> Router {
         Router::new()
+            .route("/healthz", get(healthz))
+            .route("/readyz", get(readyz))
             .route("/upload", post(upload))
             .route("/uploads/*path", get(serve_image))
             .layer(AddExtensionLayer::new(TokenConfig(Arc::new(
                 token.to_string(),
             ))))
             .layer(AddExtensionLayer::new(limiter))
+    }
+
+    #[test]
+    fn load_token_prefers_file_over_env() {
+        let path = std::env::temp_dir().join(format!("img-server-token-{}.txt", Uuid::new_v4()));
+        std::fs::write(&path, "file-secret\n").unwrap();
+        let config = load_token_from(
+            Some("env-secret".to_string()),
+            Some(path.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        assert_eq!(*config.0, "file-secret");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_token_falls_back_to_env_when_file_path_blank() {
+        let config =
+            load_token_from(Some("env-secret".to_string()), Some("   ".to_string())).unwrap();
+        assert_eq!(*config.0, "env-secret");
+    }
+
+    #[test]
+    fn load_token_rejects_missing_file() {
+        let missing =
+            std::env::temp_dir().join(format!("img-server-missing-token-{}.txt", Uuid::new_v4()));
+        let result = load_token_from(
+            Some("env-secret".to_string()),
+            Some(missing.to_string_lossy().into_owned()),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn load_token_rejects_empty_file() {
+        let path =
+            std::env::temp_dir().join(format!("img-server-empty-token-{}.txt", Uuid::new_v4()));
+        std::fs::write(&path, "  \n").unwrap();
+        let result = load_token_from(
+            Some("env-secret".to_string()),
+            Some(path.to_string_lossy().into_owned()),
+        );
+        assert!(result.is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn healthz_returns_ok_without_auth() {
+        let request = Request::builder()
+            .method("GET")
+            .uri("/healthz")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], br#"{"status":"ok"}"#);
+    }
+
+    #[tokio::test]
+    async fn readyz_returns_ready_without_auth() {
+        let request = Request::builder()
+            .method("GET")
+            .uri("/readyz")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], br#"{"status":"ready"}"#);
     }
 
     #[tokio::test]
