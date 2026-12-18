@@ -55,20 +55,20 @@
 
 2. 按语义化版本确定新版本号（bug/安全修复 → PATCH；新功能 → MINOR；不兼容变更 → 1.0+ 用 MAJOR、0.x 用 MINOR；纯文档/测试/CI/无行为变化重构不发版）。
 
-3. 更新所有版本声明，例如从 `v1.2.0` 升到 `v1.2.1`：
+3. 更新所有版本声明，例如从 `v1.3.0` 升到 `v1.3.1`：
 
    ```bash
    # 修改 Cargo.toml 的 version，并用 cargo 更新 Cargo.lock 中的版本
    cargo test --bin img-server
    # 同步更新 README.md、AGENTS.md、Dockerfile、Makefile、compose.yaml、compose.dev.yaml、docs/operations.md
-   python3 scripts/check_release_version.py --version v1.2.1
+   python3 scripts/check_release_version.py --version v1.3.1
    ```
 
 4. 提交版本号变更并推送到 `main`：
 
    ```bash
    git add Cargo.toml Cargo.lock README.md AGENTS.md Dockerfile Makefile compose.yaml compose.dev.yaml docs/operations.md
-   git commit -m "chore: 发布 v1.2.1"
+   git commit -m "chore: 发布 v1.3.1"
    git push origin main
    ```
 
@@ -77,8 +77,8 @@
 6. 在该版本提交上创建 annotated tag 并推送：
 
    ```bash
-   git tag -a v1.2.1 -m "rust-img-server v1.2.1"
-   git push origin v1.2.1
+   git tag -a v1.2.1 -m "rust-img-server v1.3.1"
+   git push origin v1.3.1
    ```
 
 7. 等待并确认 `release` workflow 三个 job 成功：
@@ -90,8 +90,8 @@
 8. 验证镜像（未登录 GHCR）：
 
    ```bash
-   docker buildx imagetools inspect ghcr.io/fei-ai-hub/rust-img-server:v1.2.1
-   DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/rust-img-server:v1.2.1
+   docker buildx imagetools inspect ghcr.io/fei-ai-hub/rust-img-server:v1.3.1
+   DOCKER_CONFIG=$(mktemp -d) docker pull ghcr.io/fei-ai-hub/rust-img-server:v1.3.1
    ```
 
 9. 部署时固定版本或 digest：

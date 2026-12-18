@@ -35,7 +35,7 @@ curl http://127.0.0.1:3000/readyz
 镜像 tag 写在 `compose.yaml` 中，例如：
 
 ```yaml
-image: ghcr.io/fei-ai-hub/rust-img-server:v1.2.0
+image: ghcr.io/fei-ai-hub/rust-img-server:v1.3.0
 ```
 
 不要使用 `latest`，也不要省略 tag。`compose.yaml` 默认只绑定 `127.0.0.1:3000`；公网访问必须前置 Caddy、Nginx 等 TLS 反向代理，并在代理层配置 per-IP 限流与磁盘配额。
@@ -61,7 +61,7 @@ UPLOAD_TOKEN=<token>
 # 1. 备份数据目录
 sudo tar -C /srv/rust-img-server -czf /srv/rust-img-server/backup-$(date +%Y%m%d-%H%M%S).tar.gz uploads
 
-# 2. 修改 compose.yaml 中的固定 tag，例如 v1.2.0 -> v1.2.1
+# 2. 修改 compose.yaml 中的固定 tag，例如 v1.3.0 -> v1.3.1
 # 3. 拉取并重建
 docker compose pull
 docker compose up -d
