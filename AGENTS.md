@@ -22,6 +22,8 @@
 ```bash
 make check          # cargo fmt --check + clippy -D warnings + cargo test
 make test           # cargo test --bin img-server
+make test-e2e       # 真实进程 HTTP 端到端测试
+make test-e2e-build # 构建后运行端到端测试
 make build          # cargo build --release --locked --bin img-server
 cargo fmt --check
 cargo clippy --bin img-server -- -D warnings
@@ -57,8 +59,8 @@ cargo test --bin img-server
 
 ## 发布约定
 
-- 发布遵循组织 `release-conventions.md`；默认分支 push/PR 只运行 CI 测试（`test`、`docker-build-amd64`、`docker-build-arm64` 并行，本项目未启用 `:main` 开发镜像，不发布镜像）。
-- 稳定版采用 tag 驱动：收到用户/维护者明确发布指令后，先提交并推送版本号变更到 `main`，等待该提交 CI 通过，再创建 annotated tag `vX.Y.Z` 并推送。tag push（或对已有 tag 手动 `workflow_dispatch --ref vX.Y.Z`）触发 `.github/workflows/release.yml`，校验 tag 存在且为稳定版 annotated tag、指向 `main` 提交、版本声明与 tag 一致、该提交 `ci.yml` push 运行中 `test`/`docker-build-amd64`/`docker-build-arm64` 全部成功（未完成时最多等待 30 分钟）后，幂等确保非 draft、非 prerelease 的 GitHub Release 存在，并以 tag ref 调用组织 reusable workflow 发布 `vX.Y.Z` + `latest` 多架构镜像并校验 package Public。
+- 发布遵循组织 `release-conventions.md`；默认分支 push/PR 只运行 CI 测试（`test`、`e2e`、`docker-build-amd64`、`docker-build-arm64` 并行，本项目未启用 `:main` 开发镜像，不发布镜像）。
+- 稳定版采用 tag 驱动：收到用户/维护者明确发布指令后，先提交并推送版本号变更到 `main`，等待该提交 CI 通过，再创建 annotated tag `vX.Y.Z` 并推送。tag push（或对已有 tag 手动 `workflow_dispatch --ref vX.Y.Z`）触发 `.github/workflows/release.yml`，校验 tag 存在且为稳定版 annotated tag、指向 `main` 提交、版本声明与 tag 一致、该提交 `ci.yml` push 运行中 `test`/`e2e`/`docker-build-amd64`/`docker-build-arm64` 全部成功（未完成时最多等待 30 分钟）后，幂等确保非 draft、非 prerelease 的 GitHub Release 存在，并以 tag ref 调用组织 reusable workflow 发布 `vX.Y.Z` + `latest` 多架构镜像并校验 package Public。
 - **禁止自动发布 Release**：未收到用户/维护者明确发布指令前，不得创建或推送 `vX.Y.Z` tag，不得创建或发布 GitHub Release，也不得自动执行发布版本号升级提交；完成开发/修复后应停在默认分支并等待指令。
 - 发布统一使用 `fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，不要重复实现 GHCR 登录、多架构构建和 package 可见性校验；镜像库 `ghcr.io/fei-ai-hub/rust-img-server`（GHCR Public）。
 - 已发布 tag 不可移动、删除或重打；发布错误时发下一个 PATCH。Release notes 格式按组织模板：标题 `rust-img-server vX.Y.Z`、分类小节、上一 tag 到当前 tag 全部 commit（7 位短 SHA）、compare 链接和镜像地址。

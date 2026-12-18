@@ -124,6 +124,36 @@ jobs:
 
           echo "smoke test passed"
 
+  e2e:
+    name: e2e
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Cache Cargo
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          . "$HOME/.cargo/env"
+          rustc --version
+          cargo --version
+
+      - name: Run e2e tests
+        run: |
+          . "$HOME/.cargo/env"
+          python3 scripts/e2e_test.py --build
+
   docker-build-amd64:
     name: docker-build-amd64
     runs-on: ubuntu-22.04

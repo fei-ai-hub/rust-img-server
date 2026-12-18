@@ -4,7 +4,7 @@ CARGO   ?= cargo
 PYTHON  ?= python3
 COMPOSE  = docker compose -f compose.yaml -f compose.dev.yaml
 
-.PHONY: build run test test-race fmt lint check docker-build up deploy down logs release-check clean
+.PHONY: build run test test-race test-e2e test-e2e-build fmt lint check docker-build up deploy down logs release-check clean
 
 build:
 	$(CARGO) build --release --locked --bin $(APP)
@@ -17,6 +17,12 @@ test:
 
 test-race:
 	$(CARGO) test --release --bin $(APP)
+
+test-e2e:
+	$(PYTHON) scripts/e2e_test.py
+
+test-e2e-build:
+	$(PYTHON) scripts/e2e_test.py --build
 
 fmt:
 	$(CARGO) fmt
