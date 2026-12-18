@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use axum::{
     body::{Bytes, Empty},
     extract::{FromRequest, Path, RequestParts},
-    http::{header, HeaderMap, HeaderValue},
+    http::{header, HeaderMap, HeaderName, HeaderValue},
     response::IntoResponse,
     routing::get,
     routing::post,
@@ -19,6 +19,43 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
+
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const APP_CSS: &str = include_str!("../web/app.css");
+const APP_JS: &str = include_str!("../web/app.js");
+const STATIC_CSP: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+fn static_response(content_type: &'static str, body: &'static str) -> Response<Body> {
+    let mut response = Response::new(Body::from(body));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(STATIC_CSP),
+    );
+    response
+}
+
+async fn index_html() -> Response<Body> {
+    static_response("text/html; charset=utf-8", INDEX_HTML)
+}
+
+async fn app_css() -> Response<Body> {
+    static_response("text/css; charset=utf-8", APP_CSS)
+}
+
+async fn app_js() -> Response<Body> {
+    static_response("application/javascript; charset=utf-8", APP_JS)
+}
 
 #[derive(Clone)]
 struct TokenConfig(Arc<String>);
@@ -461,6 +498,9 @@ async fn main() {
     };
 
     let app = Router::new()
+        .route("/", get(index_html))
+        .route("/assets/app.css", get(app_css))
+        .route("/assets/app.js", get(app_js))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/upload", post(upload))
@@ -608,6 +648,9 @@ mod tests {
 
     fn app_with_token_and_limiter(token: &str, limiter: UploadLimiter) -> Router {
         Router::new()
+            .route("/", get(index_html))
+            .route("/assets/app.css", get(app_css))
+            .route("/assets/app.js", get(app_js))
             .route("/healthz", get(healthz))
             .route("/readyz", get(readyz))
             .route("/upload", post(upload))
@@ -686,6 +729,67 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[..], br#"{"status":"ready"}"#);
+    }
+
+    #[tokio::test]
+    async fn index_serves_embedded_html_with_security_headers() {
+        let request = Request::builder()
+            .method("GET")
+            .uri("/")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("script-src 'self'"));
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("/assets/app.js"));
+        assert!(html.contains("/assets/app.css"));
+    }
+
+    #[tokio::test]
+    async fn static_assets_serve_css_and_js() {
+        let css = Request::builder()
+            .method("GET")
+            .uri("/assets/app.css")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_with_token("secret").oneshot(css).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/css; charset=utf-8"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+
+        let js = Request::builder()
+            .method("GET")
+            .uri("/assets/app.js")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_with_token("secret").oneshot(js).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/javascript; charset=utf-8"
+        );
     }
 
     #[tokio::test]
