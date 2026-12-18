@@ -12,7 +12,7 @@
 
 - 仓库：`fei-ai-hub/rust-img-server`，默认分支 `main`。
 - 单文件 Rust 服务：`src/main.rs`（Rust 2021，axum 0.3）。测试写在文件内 `#[cfg(test)] mod tests`。
-- 版本：`v1.1.2`。版本号来源为 `Cargo.toml`，发布前必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md` 保持一致并用 `scripts/check_release_version.py` 校验。
+- 版本：`v1.2.0`。版本号来源为 `Cargo.toml`，发布前必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md` 保持一致并用 `scripts/check_release_version.py` 校验。
 - 文档：`README.md`、`docs/design.md`、`docs/api.md`、`docs/operations.md`、`RELEASING.md`。
 - 工具链固定为 `rust-toolchain.toml` 的 `1.99.0`，`Cargo.lock` 必须提交。
 

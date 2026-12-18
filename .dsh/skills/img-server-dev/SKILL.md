@@ -12,7 +12,7 @@ description: Build, run, test, and smoke-test rust-img-server — a single-file 
 - 依赖刻意偏旧：`axum 0.3`、`hyper 0.14`、`base64 0.13`、`uuid 0.8`、`tokio 1`。
 - 工具链由 `rust-toolchain.toml` 固定（当前 1.99.0），CI 用 rustup 按它安装。
 - 启动要求 `UPLOAD_TOKEN` 或 `UPLOAD_TOKEN_FILE`（文件优先），缺失/空白/非可打印 ASCII 直接 stderr 报错并 `exit(1)`。
-- 版本号来源为 `Cargo.toml`，当前版本 `v1.1.2`；改动版本声明时同步更新 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md`，并运行 `python3 scripts/check_release_version.py --version vX.Y.Z`。
+- 版本号来源为 `Cargo.toml`，当前版本 `v1.2.0`；改动版本声明时同步更新 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md`，并运行 `python3 scripts/check_release_version.py --version vX.Y.Z`。
 
 ## 常用命令
 

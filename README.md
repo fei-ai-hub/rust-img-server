@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/fei-ai-hub/rust-img-server/actions/workflows/ci.yml/badge.svg)](https://github.com/fei-ai-hub/rust-img-server/actions/workflows/ci.yml)
 
-当前版本：`v1.1.2`。
+当前版本：`v1.2.0`。
 
 一个单文件 Rust/axum 图片上传与读取服务：`POST /upload` 校验 token 后接收 base64 图片并落盘，`GET /uploads/*path` 公开流式返回图片。
 
@@ -40,7 +40,7 @@
 
 生产部署只拉取已发布镜像，不在部署节点构建源码。默认仅监听 `127.0.0.1:3000`；公网访问必须前置 Caddy、Nginx 等 TLS 反向代理。
 
-镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/rust-img-server:v1.1.2`，不要使用 `latest` 或省略 tag。
+镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/rust-img-server:v1.2.0`，不要使用 `latest` 或省略 tag。
 
 ```bash
 cp .env.example .env
