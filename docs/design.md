@@ -7,6 +7,8 @@
 - `POST /upload`：校验 `UPLOAD_TOKEN` 后接收 base64 data URL，解码并写入 `uploads/YYYY/MM/DD/<uuid>.<ext>`，返回 `{"uri":"/uploads/..."}`。
 - `GET /uploads/*path`：公开读取并流式返回图片。
 - `GET /healthz`、`GET /readyz`：供 Compose healthcheck 和负载均衡探活。
+- `GET /`、`GET /assets/app.css`、`GET /assets/app.js`：内嵌的图片管理 Web 界面静态资源。
+- `GET /api/images`、`DELETE /api/images/*path`：受 `UploadAuth` 保护的图片列表与删除管理接口。
 
 全部业务代码和单元测试位于 `src/main.rs`。
 
@@ -15,7 +17,10 @@
 ```text
 HTTP 请求
   │
+  ├── /, /assets/*             → 无鉴权，返回内嵌 HTML/CSS/JS 管理界面
   ├── /healthz, /readyz        → 无鉴权，返回 JSON 状态
+  ├── /api/images              → UploadAuth → 扫描 uploads/ 返回图片列表
+  ├── /api/images/*path        → UploadAuth → 普通图片文件校验 → 删除并清理空目录
   ├── /upload                  → UploadAuth + UploadPermit + UploadBody → 解码落盘
   └── /uploads/*path           → 路径校验 → tokio::fs 读取 → 流式响应
 ```
@@ -47,6 +52,13 @@ HTTP 请求
 - 使用 `Body::channel` 按 `64 KiB` 分块流式读取，响应带 `Content-Length`、按扩展名映射的 `Content-Type`、`X-Content-Type-Options: nosniff` 和长缓存头 `Cache-Control: public, max-age=31536000, immutable`。
 - 当前不处理 symlink；如需更强隔离可在后续引入 canonicalize 前缀校验。
 
+## Web 管理界面与管理 API
+
+- 静态页面位于 `web/index.html`、`web/app.css`、`web/app.js`，通过 `include_str!` 编进二进制。静态响应统一带 `nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-cache` 和严格 CSP（只允许同源脚本/样式，图片允许同源及 data/blob）。
+- 页面首次打开输入 `UPLOAD_TOKEN`；令牌保存在 `sessionStorage`，所有管理/上传请求通过 `Authorization: Bearer` 头发送，收到 `401` 时清除令牌并回到登录界面。前端只用 `textContent`/DOM API 渲染路径，不把服务端字符串拼进 `innerHTML`，也不使用外部 CDN、字体或内联脚本/样式。
+- `list_images_in(root)` 使用异步栈迭代扫描目录，跳过符号链接、非图片扩展名和非法相对组件；返回 `path`、`uri`、`size`、`modified`（Unix 秒），按修改时间倒序、路径升序排序；根目录不存在返回空列表。列表接口一次返回全部图片，适合个人/小规模图库。
+- `sanitize_upload_path` 由 `serve_image` 与 `delete_image_in` 共用：拒绝包含 `..` 的路径、空路径及 `ParentDir`/`RootDir`/`Prefix` 组件。删除只接受普通图片文件（用 `symlink_metadata` 拒绝符号链接和目录），删除后循环清理空父目录但绝不删除 `uploads/` 根目录。
+
 ## 健康检查与可观测性
 
 - `/healthz` 返回 `{"status":"ok"}`，`/readyz` 返回 `{"status":"ready"}`，Compose healthcheck 使用 `/readyz`。
@@ -65,4 +77,5 @@ HTTP 请求
 
 - 单实例本地文件存储，无分布式共享存储；上传目录备份直接针对宿主机 bind mount 目录操作。
 - 未实现 per-IP 速率限制、磁盘配额、token 轮换；生产通过 TLS 反向代理补充限流和配额。
+- 管理界面未实现分页、批量删除或图片编辑；列表一次返回全部图片，极大目录后续可加分页。
 - 并发上传许可在完整处理（含解码与落盘）期间持有，防止大请求同时进入内存；峰值内存受 body 上限 × 并发数约束。

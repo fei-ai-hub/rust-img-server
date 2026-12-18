@@ -926,6 +926,50 @@ mod tests {
         let html = std::str::from_utf8(&body).unwrap();
         assert!(html.contains("/assets/app.js"));
         assert!(html.contains("/assets/app.css"));
+        assert!(html.contains("id=\"image-grid\""));
+        assert!(html.contains("id=\"token-form\""));
+        assert!(html.contains("id=\"upload-input\""));
+    }
+
+    #[tokio::test]
+    async fn static_assets_have_no_inline_script_or_external_cdn() {
+        let html_response = app_with_token("secret")
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html = hyper::body::to_bytes(html_response.into_body())
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(!html.contains("onclick="));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<style"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+
+        for uri in ["/assets/app.css", "/assets/app.js"] {
+            let response = app_with_token("secret")
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            let text = std::str::from_utf8(&body).unwrap();
+            assert!(!text.contains("http://"), "external url in {uri}");
+            assert!(!text.contains("https://"), "external url in {uri}");
+        }
     }
 
     #[tokio::test]

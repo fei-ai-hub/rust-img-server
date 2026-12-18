@@ -3,13 +3,70 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>图片管理</title>
+  <title>图片管理 - rust-img-server</title>
   <link rel="stylesheet" href="/assets/app.css">
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
-  <main>
-    <h1>图片管理</h1>
+  <header class="topbar">
+    <div class="brand">
+      <h1>图片管理</h1>
+      <span class="subtitle">rust-img-server</span>
+    </div>
+    <div id="session-info" class="session" hidden>
+      <button id="refresh-button" class="button secondary" type="button">刷新</button>
+      <button id="logout-button" class="button secondary" type="button">退出管理</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="token-panel" class="panel auth-panel">
+      <h2>连接管理接口</h2>
+      <p class="muted">输入服务启动时配置的 <code>UPLOAD_TOKEN</code>，令牌仅保存在当前浏览器标签页会话中。</p>
+      <form id="token-form" autocomplete="off">
+        <label for="token-input">管理令牌</label>
+        <div class="token-row">
+          <input id="token-input" name="token" type="password" placeholder="UPLOAD_TOKEN" autocomplete="off" required>
+          <button class="button primary" type="submit">连接</button>
+        </div>
+      </form>
+      <p id="token-error" class="error" role="alert" hidden></p>
+    </section>
+
+    <section id="manager-panel" hidden>
+      <div class="toolbar">
+        <div class="search-box">
+          <label class="sr-only" for="search-input">搜索图片</label>
+          <input id="search-input" type="search" placeholder="搜索图片路径..." autocomplete="off">
+        </div>
+        <button id="upload-trigger" class="button primary" type="button">上传图片</button>
+        <input id="upload-input" type="file" accept="image/png,image/webp,image/jpeg,image/gif" multiple hidden>
+      </div>
+
+      <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-label="拖拽或点击上传图片">
+        <strong>拖拽图片到这里，或点击上传</strong>
+        <span class="muted">支持 PNG / WebP / JPG / GIF，单张不超过 7 MiB，可多选依次上传</span>
+      </div>
+
+      <div id="status-bar" class="status-bar" role="status" hidden>
+        <span id="status-text"></span>
+      </div>
+      <div id="error-banner" class="error-banner" role="alert" hidden></div>
+
+      <div class="list-header">
+        <h2>已上传图片</h2>
+        <span id="image-count" class="muted"></span>
+      </div>
+
+      <div id="empty-state" class="empty-state" hidden>
+        <p id="empty-message">还没有上传图片。</p>
+        <p class="muted">拖拽图片到上方区域即可开始上传。</p>
+      </div>
+      <div id="loading-state" class="empty-state">
+        <p>正在加载图片列表...</p>
+      </div>
+      <div id="image-grid" class="image-grid"></div>
+    </section>
   </main>
 </body>
 </html>

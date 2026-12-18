@@ -14,6 +14,7 @@
 - 单文件 Rust 服务：`src/main.rs`（Rust 2021，axum 0.3）。测试写在文件内 `#[cfg(test)] mod tests`。
 - 版本：`v1.2.0`。版本号来源为 `Cargo.toml`，发布前必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md` 保持一致并用 `scripts/check_release_version.py` 校验。
 - 文档：`README.md`、`docs/design.md`、`docs/api.md`、`docs/operations.md`、`RELEASING.md`。
+- Web 管理界面：`web/index.html`、`web/app.css`、`web/app.js` 通过 `include_str!` 内嵌到二进制，浏览器访问 `/` 输入 `UPLOAD_TOKEN` 后可浏览、复制链接、上传和删除图片。
 - 工具链固定为 `rust-toolchain.toml` 的 `1.99.0`，`Cargo.lock` 必须提交。
 
 ## 开发命令
@@ -34,7 +35,9 @@ cargo test --bin img-server
 ## 安全约定
 
 - `POST /upload` 由 `UploadAuth` 提取器保护，使用常量时间 token 比较；缺失/错误 token 返回 `401` 并带 `WWW-Authenticate: Bearer`。
-- `GET /uploads/*path`、`/healthz`、`/readyz` 公开；不要把敏感文件放入 `uploads/`。
+- `GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 公开；不要把敏感文件放入 `uploads/`。
+- `GET /api/images`、`DELETE /api/images/*path` 必须由 `UploadAuth` 保护，沿用 Bearer token；列表忽略符号链接/非图片；删除只允许普通图片文件，拒绝 `..`、目录、符号链接和非图片（返回 `404`），清理空日期目录但不删除 `uploads/` 根目录。
+- 静态资源响应必须保留 `nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-cache` 和严格 CSP；前端不得引入内联脚本/样式、外部 CDN 或把服务端字符串拼进 `innerHTML`，token 只存 `sessionStorage`，收到 `401` 清除 token。
 - 请求路径上禁止 `unwrap/expect`；畸形输入返回 4xx，建目录/写文件失败返回 500。
 - 保持上传上限：body ≤ 10 MiB、图片 ≤ 7 MiB、并发 ≤ 8、排队超时 2 秒（429）、body 读取超时 30 秒（408）。
 - 路径包含 `..` 或非法组件必须拒绝，避免路径穿越。

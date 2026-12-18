@@ -4,7 +4,7 @@
 
 当前版本：`v1.2.0`。
 
-一个单文件 Rust/axum 图片上传与读取服务：`POST /upload` 校验 token 后接收 base64 图片并落盘，`GET /uploads/*path` 公开流式返回图片。
+一个单文件 Rust/axum 图片上传与读取服务：`POST /upload` 校验 token 后接收 base64 图片并落盘，`GET /uploads/*path` 公开流式返回图片；内置 `/` Web 管理界面用于浏览、复制链接、上传和删除图片。
 
 - 接口参考：[docs/api.md](docs/api.md)
 - 设计说明：[docs/design.md](docs/design.md)
@@ -23,7 +23,7 @@
 | `RUST_IMG_SERVER_MEM_LIMIT` | Compose 内存限制 | `1g` |
 | `RUST_IMG_SERVER_CPUS` | Compose CPU 限制 | `2.0` |
 
-`POST /upload` 使用 `Authorization: Bearer <token>`；`GET /uploads/*path`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
+`POST /upload` 与 `/api/images` 管理接口使用 `Authorization: Bearer <token>`；`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
 
 > 上传接口只限制请求大小和并发；per-IP 速率限制、磁盘配额和请求总超时建议放在 TLS 反向代理层配置。公网部署不要把 3000 端口直接暴露到公网。
 
@@ -35,6 +35,18 @@
 - 上传 body 读取超过 **30 秒**返回 `408 Request Timeout`
 - 超限返回 `413 Payload Too Large`，不会落盘
 - 支持类型：png / webp / jpg / jpeg / gif
+
+## Web 管理界面
+
+浏览器访问 `http://127.0.0.1:3000/`（或部署后的实际地址），输入服务配置的 `UPLOAD_TOKEN` 即可管理已上传图片：
+
+- 缩略图网格浏览、按路径搜索、新窗口打开原图
+- 复制图片的绝对访问 URL
+- 拖拽或选择多张图片依次上传（PNG / WebP / JPG / GIF，单张 ≤ 7 MiB）
+- 删除图片（带确认提示）
+- 令牌仅保存在当前标签页 `sessionStorage`，收到 `401` 会清除令牌并回到登录界面
+
+管理界面和静态资源已内嵌在二进制中，不需要额外的 Node 构建链或静态文件服务。静态页面本身公开但不包含图片数据；`GET /api/images`、`DELETE /api/images/*path` 需要 Bearer token。删除只允许 `uploads/` 下的普通图片文件，拒绝路径穿越、目录和符号链接。
 
 ## 快速开始（Docker Compose + GHCR）
 
