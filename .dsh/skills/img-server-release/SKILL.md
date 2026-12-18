@@ -9,13 +9,13 @@ description: Release rust-img-server — tag-driven GHCR releases via org reusab
 
 - 组织规约：默认分支 push/PR 只跑 CI；稳定版采用 tag 驱动发布；**未收到用户/维护者明确发布指令前，不得创建/推送 tag、不得创建 GitHub Release、不得自动执行版本号升级提交**。
 - 工作流：
-  - `.github/workflows/ci.yml`：push `main` / PR 运行 `test`（fmt、clippy、单元测试、release 构建、冒烟）与 `docker-build`（校验 compose、构建并冒烟镜像的上传/读取与健康检查，并验证多架构构建）；
+  - `.github/workflows/ci.yml`：push `main` / PR 并行运行 `test`（fmt、clippy、单元测试、release 构建、冒烟）与 `docker-build-amd64` / `docker-build-arm64`（校验 compose、分别构建并冒烟镜像的上传/读取与健康检查，带 buildx GHA 缓存）；
   - `.github/workflows/release.yml`：push 稳定版 annotated tag `vX.Y.Z`（或 `workflow_dispatch --ref vX.Y.Z` 重跑）→ `verify` 校验 tag/版本声明/默认分支 CI → `release` 幂等创建 GitHub Release → `publish` 调用组织 reusable workflow 发布 `vX.Y.Z` + `latest`；
   - `.github/workflows/ghcr-cleanup.yml`：每周清理 30 天前 untagged GHCR 版本（`account: fei-ai-hub`，手动触发默认 dry-run）。
 - 镜像库：`ghcr.io/fei-ai-hub/rust-img-server`（GHCR Public，多架构 `linux/amd64` + `linux/arm64`），生产只使用固定版本 tag 或 digest。
 - 统一发布入口：`fei-ai-hub/.github/.github/workflows/ghcr-publish.yml@main`，不要在项目内重复实现 GHCR 登录、多架构构建和 package 可见性校验。
 - 版本声明需要同步：`Cargo.toml`、`Cargo.lock`、`README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md`；由 `scripts/check_release_version.py` 校验，`release` workflow 也会复核。
-- `scripts/verify_release_ci.py` 校验 tag 指向提交在默认分支上的 `ci.yml` push run 中 `test`、`docker-build` 均成功（有界等待 30 分钟）。
+- `scripts/verify_release_ci.py` 校验 tag 指向提交在默认分支上的 `ci.yml` push run 中 `test`、`docker-build-amd64`、`docker-build-arm64` 均成功（有界等待 30 分钟）。
 
 ## 日常开发
 
@@ -23,7 +23,7 @@ description: Release rust-img-server — tag-driven GHCR releases via org reusab
 git push origin main
 ```
 
-- push `main` 只运行 CI（`test`、`docker-build`），不发布镜像。
+- push `main` 只运行 CI（`test`、`docker-build-amd64`、`docker-build-arm64`），不发布镜像。
 - 生产部署固定 `vX.Y.Z` 或 GHCR digest，不要用 `latest`。
 
 ## 稳定版发布（收到明确发布指令后）
@@ -44,7 +44,7 @@ git push origin main
    git push origin main
    ```
 
-4. 等待 `main` 上该提交的 CI（`test`、`docker-build`）成功。
+4. 等待 `main` 上该提交的 CI（`test`、`docker-build-amd64`、`docker-build-arm64`）成功。
 5. 创建并推送 annotated tag：
 
    ```bash

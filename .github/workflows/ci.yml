@@ -24,6 +24,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
+      - name: Cache Cargo
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       - name: Install Rust toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -113,10 +124,10 @@ jobs:
 
           echo "smoke test passed"
 
-  docker-build:
-    name: docker-build
+  docker-build-amd64:
+    name: docker-build-amd64
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -125,58 +136,30 @@ jobs:
           docker compose -f compose.yaml config >/dev/null
           docker compose -f compose.yaml -f compose.dev.yaml config >/dev/null
 
-      - name: Build amd64 image for smoke test
-        run: docker build -f Dockerfile -t rust-img-server:ci .
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Build amd64 image
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: rust-img-server:ci
+          provenance: false
+          cache-from: type=gha,scope=rust-img-server-amd64
+          cache-to: type=gha,mode=max,scope=rust-img-server-amd64
 
       - name: Smoke test image
-        run: |
-          set -euo pipefail
-          [ "$(docker image inspect --format '{{.Config.User}}' rust-img-server:ci)" = "1000:1000" ]
+        run: ./scripts/container_smoke_test.sh rust-img-server:ci linux/amd64
 
-          uploads_dir=$(mktemp -d)
-          sudo chown 1000:1000 "$uploads_dir"
-          sudo chmod 755 "$uploads_dir"
-          cleanup() {
-            docker rm -f rust-img-server-ci >/dev/null 2>&1 || true
-            sudo rm -rf "$uploads_dir"
-          }
-          trap cleanup EXIT
-
-          docker run -d --name rust-img-server-ci \
-            -e UPLOAD_TOKEN=secret \
-            -v "$uploads_dir:/opt/work/uploads" \
-            -p 3000:3000 \
-            rust-img-server:ci
-
-          for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3000/readyz >/dev/null 2>&1; then break; fi
-            sleep 1
-          done
-          curl -fsS http://127.0.0.1:3000/readyz | grep -q '"status":"ready"'
-          curl -fsS http://127.0.0.1:3000/healthz | grep -q '"status":"ok"'
-
-          # 未带 token 的上传必须 401
-          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/upload \
-            -H 'content-type: application/json' -d '{"base64_img":"data:image/png;base64,iVBORw0KGgo="}')
-          [ "$code" = "401" ] || { echo "expected 401, got $code"; exit 1; }
-
-          # 带 token 上传必须成功，并能在挂载目录中看到属主为 1000 的文件
-          response=$(curl -fsS -X POST http://127.0.0.1:3000/upload \
-            -H 'authorization: Bearer secret' \
-            -H 'content-type: application/json' \
-            -d '{"base64_img":"data:image/png;base64,iVBORw0KGgo="}')
-          uri=$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["uri"])')
-          [ -n "$uri" ] || { echo "upload returned no uri: $response"; exit 1; }
-
-          code=$(curl -s -D /tmp/img-headers -o /dev/null -w '%{http_code}' "http://127.0.0.1:3000$uri")
-          [ "$code" = "200" ] || { echo "expected 200 reading $uri, got $code"; exit 1; }
-          grep -qi '^content-type: image/png' /tmp/img-headers \
-            || { echo "missing image/png content-type for $uri"; cat /tmp/img-headers; exit 1; }
-
-          uploaded=$(find "$uploads_dir" -type f -name '*.png' | head -n 1)
-          [ -n "$uploaded" ] || { echo "uploaded file not found in bind mount"; exit 1; }
-          owner=$(stat -c '%u' "$uploaded")
-          [ "$owner" = "1000" ] || { echo "unexpected uploaded file owner: $owner"; exit 1; }
+  docker-build-arm64:
+    name: docker-build-arm64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4.4.0
@@ -184,11 +167,17 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v4.4.1
 
-      - name: Build multi-arch image (no push)
+      - name: Build arm64 image
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
           file: Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: false
-          load: false
+          platforms: linux/arm64
+          load: true
+          tags: rust-img-server:ci-arm64
+          provenance: false
+          cache-from: type=gha,scope=rust-img-server-arm64
+          cache-to: type=gha,mode=max,scope=rust-img-server-arm64
+
+      - name: Smoke test image
+        run: ./scripts/container_smoke_test.sh rust-img-server:ci-arm64 linux/arm64

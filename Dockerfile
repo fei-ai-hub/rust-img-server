@@ -31,11 +31,24 @@ RUN set -eux; \
     fi
 
 COPY Cargo.toml Cargo.lock ./
+
+# 先只编译依赖，配合 buildx GHA 缓存复用工具链与依赖产物；Cargo.lock 变化时才重新编译依赖层。
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    set -eux; \
+    mkdir -p src; \
+    printf 'fn main() {}\n' > src/main.rs; \
+    if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
+        cargo build --release --locked --bin img-server; \
+    else \
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            cargo build --release --locked --target aarch64-unknown-linux-gnu --bin img-server; \
+    fi
+
 COPY src ./src
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
     set -eux; \
+    find src -type f -exec touch {} +; \
     if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
         cargo build --release --locked --bin img-server; \
         cp target/release/img-server /out-img-server; \

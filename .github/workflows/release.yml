@@ -71,7 +71,7 @@ jobs:
             --sha "$GITHUB_SHA" \
             --branch "$DEFAULT_BRANCH" \
             --workflow .github/workflows/ci.yml \
-            --required-jobs test,docker-build \
+            --required-jobs test,docker-build-amd64,docker-build-arm64 \
             --wait-seconds 1800
           {
             echo "### Release verification passed"
@@ -79,7 +79,7 @@ jobs:
             echo "- Tag: \`$VERSION\`"
             echo "- Commit: \`$GITHUB_SHA\`"
             echo "- Version declarations: consistent"
-            echo "- Required CI jobs: \`test\`, \`docker-build\`"
+            echo "- Required CI jobs: \`test\`, \`docker-build-amd64\`, \`docker-build-arm64\`"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
