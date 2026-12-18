@@ -14,7 +14,7 @@
 - 单文件 Rust 服务：`src/main.rs`（Rust 2021，axum 0.3）。测试写在文件内 `#[cfg(test)] mod tests`。
 - 版本：`v1.3.0`。版本号来源为 `Cargo.toml`，发布前必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md` 保持一致并用 `scripts/check_release_version.py` 校验。
 - 文档：`README.md`、`docs/design.md`、`docs/api.md`、`docs/operations.md`、`RELEASING.md`。
-- Web 管理界面：`web/index.html`、`web/app.css`、`web/app.js` 通过 `include_str!` 内嵌到二进制，浏览器访问 `/` 输入 `UPLOAD_TOKEN` 后可浏览、复制链接、上传和删除图片。
+- Web 管理界面：`web/index.html`、`web/app.css`、`web/app.js` 通过 `include_str!` 内嵌到二进制，浏览器访问 `/` 使用账号密码登录（默认 `admin`，初始密码为空，首次登录强制改密，8–128 字符）后可浏览、复制链接、上传和删除图片。账号状态保存在 `data/auth.json`（由 `RUST_IMG_SERVER_AUTH_FILE` 覆盖，不能放到公开的 `uploads/`）。
 - 工具链固定为 `rust-toolchain.toml` 的 `1.99.0`，`Cargo.lock` 必须提交。
 
 ## 开发命令
@@ -34,10 +34,12 @@ cargo test --bin img-server
 
 ## 安全约定
 
-- `POST /upload` 由 `UploadAuth` 提取器保护，使用常量时间 token 比较；缺失/错误 token 返回 `401` 并带 `WWW-Authenticate: Bearer`。
+- Bearer token 路径由 `UploadAuth` 提取器校验（常量时间比较），缺失/错误 token 返回 `401` 并带 `WWW-Authenticate: Bearer`；`ApiAuth` 在 Bearer 之外额外接受有效会话 Cookie。
 - `GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 公开；不要把敏感文件放入 `uploads/`。
-- `GET /api/images`、`DELETE /api/images/*path` 必须由 `UploadAuth` 保护，沿用 Bearer token；列表忽略符号链接/非图片；删除只允许普通图片文件，拒绝 `..`、目录、符号链接和非图片（返回 `404`），清理空日期目录但不删除 `uploads/` 根目录。
-- 静态资源响应必须保留 `nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-cache` 和严格 CSP；前端不得引入内联脚本/样式、外部 CDN 或把服务端字符串拼进 `innerHTML`，token 只存 `sessionStorage`，收到 `401` 清除 token。
+- `GET /api/images`、`DELETE /api/images/*path` 必须由 Bearer token 或有效会话 Cookie 保护；列表忽略符号链接/非图片；删除只允许普通图片文件，拒绝 `..`、目录、符号链接和非图片（返回 `404`），清理空日期目录但不删除 `uploads/` 根目录。
+- 静态资源响应必须保留 `nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-cache` 和严格 CSP；前端不得引入内联脚本/样式、外部 CDN 或把服务端字符串拼进 `innerHTML`；浏览器只使用 `HttpOnly` + `SameSite=Strict` 会话 Cookie，非安全方法附带 `X-CSRF-Token`，不得在浏览器保存 `UPLOAD_TOKEN`。
+- 账户与密码：默认 `admin`、初始空密码、首次登录强制改密（8–128 字符）；密码使用 Argon2id + 随机盐，状态文件原子写入且 Unix 权限 `0600`，损坏时启动失败不得静默重置。登录失败限流；改密轮换并失效旧会话。`must_change_password=true` 的会话只能访问会话/改密/登出接口，其他受保护接口返回 `403 password_change_required`。
+- 双鉴权兼容：`POST /upload`、`/api/images`、`DELETE /api/images/*path` 同时支持现有 Bearer `UPLOAD_TOKEN` 和 Cookie 会话；带 `Authorization` 头时只按 Bearer 校验，不回退 Cookie；Bearer 路径行为/状态码保持兼容。
 - 请求路径上禁止 `unwrap/expect`；畸形输入返回 4xx，建目录/写文件失败返回 500。
 - 保持上传上限：body ≤ 10 MiB、图片 ≤ 7 MiB、并发 ≤ 8、排队超时 2 秒（429）、body 读取超时 30 秒（408）。
 - 路径包含 `..` 或非法组件必须拒绝，避免路径穿越。
@@ -48,7 +50,7 @@ cargo test --bin img-server
 - 生产部署只使用 `compose.yaml`，镜像必须是 `ghcr.io/fei-ai-hub/rust-img-server:vX.Y.Z`。
 - 部署节点只执行 `docker compose pull && docker compose up -d`。禁止 `git clone`、`docker build`、`docker compose build`、`--build` 或项目构建脚本。
 - 本地开发使用 `compose.dev.yaml` 或 `make up`，不得把 `build:` 加回生产 `compose.yaml`。
-- 持久化上传目录必须 bind mount 到宿主机固定目录，默认 `/srv/rust-img-server/uploads`，通过 `RUST_IMG_SERVER_DATA_DIR` 覆盖。禁止命名卷和匿名卷。
+- 持久化上传目录必须 bind mount 到宿主机固定目录，默认 `/srv/rust-img-server/uploads`，通过 `RUST_IMG_SERVER_DATA_DIR` 覆盖；账号状态目录也须 bind mount 到 `/opt/work/data`（默认 `/srv/rust-img-server/data`，`RUST_IMG_SERVER_STATE_DIR` 覆盖），不能放在公开的 `uploads/` 下。禁止命名卷和匿名卷。
 - 容器以 uid/gid `1000:1000` 非 root 运行，根文件系统只读，`/tmp` 使用 tmpfs，数据目录属主必须为 `1000:1000`。
 - 升级只修改 `compose.yaml` 中的固定 tag，然后重新 `pull` + `up -d`；镜像拉取失败时停止并原样报告错误，不得本地构建或换其他 registry/latest 兜底。
 - 默认只绑定 `127.0.0.1`；公网访问必须前置 TLS 反向代理，per-IP 限流和磁盘配额在代理层配置。

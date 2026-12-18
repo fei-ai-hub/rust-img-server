@@ -4,7 +4,7 @@
 
 - Docker Engine + Docker Compose v2
 - 能访问 `ghcr.io/fei-ai-hub/rust-img-server`（GHCR Public，无需登录）
-- 生产数据目录，例如 `/srv/rust-img-server/uploads`（容器内 UID/GID 为 `1000:1000`）
+- 生产数据目录，例如 `/srv/rust-img-server/uploads`（图片）和 `/srv/rust-img-server/data`（账号状态，不能放在公开的 uploads 下），容器内 UID/GID 为 `1000:1000`
 - 可打印 ASCII 的 `UPLOAD_TOKEN`（建议 `openssl rand -hex 32` 生成），或通过 `UPLOAD_TOKEN_FILE` 注入
 
 生产节点**只拉取已发布镜像**，不允许 `git clone`、`docker build`、`docker compose build`、`docker compose up --build` 或调用项目构建脚本。镜像拉取失败（401/403、tag 不存在、架构不匹配、网络失败等）时停止部署并原样报告错误，不得改用本地构建、其他 registry、`latest` 或旧镜像绕过。
@@ -18,12 +18,13 @@ chmod 600 .env
 # 编辑 .env：
 #   UPLOAD_TOKEN=<openssl rand -hex 32 生成的 token>
 #   RUST_IMG_SERVER_DATA_DIR=/srv/rust-img-server/uploads
+#   RUST_IMG_SERVER_STATE_DIR=/srv/rust-img-server/data
 #   RUST_IMG_SERVER_BIND_ADDR=127.0.0.1
 
-# 2. 准备数据目录（容器内 UID/GID 为 1000:1000）
-sudo mkdir -p /srv/rust-img-server/uploads
-sudo chown 1000:1000 /srv/rust-img-server/uploads
-sudo chmod 755 /srv/rust-img-server/uploads
+# 2. 准备数据目录与账号状态目录（容器内 UID/GID 为 1000:1000）
+sudo mkdir -p /srv/rust-img-server/uploads /srv/rust-img-server/data
+sudo chown 1000:1000 /srv/rust-img-server/uploads /srv/rust-img-server/data
+sudo chmod 755 /srv/rust-img-server/uploads /srv/rust-img-server/data
 
 # 3. 拉取并启动固定版本镜像
 docker compose pull
@@ -58,8 +59,8 @@ UPLOAD_TOKEN=<token>
 ## 4. 升级
 
 ```bash
-# 1. 备份数据目录
-sudo tar -C /srv/rust-img-server -czf /srv/rust-img-server/backup-$(date +%Y%m%d-%H%M%S).tar.gz uploads
+# 1. 备份数据目录与账号状态目录
+sudo tar -C /srv/rust-img-server -czf /srv/rust-img-server/backup-$(date +%Y%m%d-%H%M%S).tar.gz uploads data
 
 # 2. 修改 compose.yaml 中的固定 tag，例如 v1.3.0 -> v1.3.1
 # 3. 拉取并重建
@@ -90,14 +91,14 @@ docker compose logs --tail=100 rust-img-server
 ```bash
 # 备份（建议先停止写入）
 docker compose stop rust-img-server
-sudo tar -C /srv/rust-img-server -czf /srv/rust-img-server/backup-$(date +%Y%m%d-%H%M%S).tar.gz uploads
+sudo tar -C /srv/rust-img-server -czf /srv/rust-img-server/backup-$(date +%Y%m%d-%H%M%S).tar.gz uploads data
 docker compose start rust-img-server
 
 # 恢复
 docker compose stop rust-img-server
-sudo rm -rf /srv/rust-img-server/uploads
+sudo rm -rf /srv/rust-img-server/uploads /srv/rust-img-server/data
 sudo tar -C /srv/rust-img-server -xzf /srv/rust-img-server/backup-YYYYmmdd-HHMMSS.tar.gz
-sudo chown -R 1000:1000 /srv/rust-img-server/uploads
+sudo chown -R 1000:1000 /srv/rust-img-server/uploads /srv/rust-img-server/data
 docker compose start rust-img-server
 ```
 
@@ -113,6 +114,8 @@ curl http://127.0.0.1:3000/readyz
 
 - 容器启动失败：确认 `.env` 中 `UPLOAD_TOKEN` 或 `UPLOAD_TOKEN_FILE` 已设置且为可打印 ASCII。
 - 上传返回 500：确认宿主机上传目录属主为 `1000:1000` 且可写。
-- 上传返回 401：确认客户端使用 `Authorization: Bearer <token>` 且与容器内 token 一致。
+- 上传返回 401：确认客户端使用 `Authorization: Bearer <token>` 且与容器内 token 一致，或浏览器会话 Cookie 是否已登录/过期。
+- 管理界面返回 `403 password_change_required`：当前账号尚未完成首次改密，先设置新密码；返回 403（非改密提示）：检查 Cookie 会话与 `X-CSRF-Token`。
+- 首次改密提示保存失败/500：确认 `/srv/rust-img-server/data` 存在且属主为 `1000:1000` 可写。
 - 拉取镜像失败：原样报告错误并停止，不要改用本地构建或其他 registry。
 - Compose healthcheck 使用镜像内的 `wget -qO- http://127.0.0.1:3000/readyz`。

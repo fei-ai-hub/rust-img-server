@@ -7,3 +7,5 @@ services:
       dockerfile: Dockerfile
       args:
         VERSION: "v1.3.0"
+    environment:
+      RUST_IMG_SERVER_AUTH_FILE: "/opt/work/data/auth.json"

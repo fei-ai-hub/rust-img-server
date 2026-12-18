@@ -4,9 +4,57 @@
 
 ## 鉴权
 
-- `POST /upload`、`GET /api/images`、`DELETE /api/images/*path` 需要请求头 `Authorization: Bearer <UPLOAD_TOKEN>`。
-- token 缺失、格式错误或不匹配返回 `401 Unauthorized`，响应带 `WWW-Authenticate: Bearer`。
+- 现有业务接口 `POST /upload`、`GET /api/images`、`DELETE /api/images/*path` 继续支持请求头 `Authorization: Bearer <UPLOAD_TOKEN>`，状态码和 `WWW-Authenticate: Bearer` 行为保持不变；同时支持 Web 会话 Cookie（详见“会话与账户”）。
+- 使用 Cookie 会话的 `POST`/`DELETE` 请求必须携带 `X-CSRF-Token: <csrf_token>`；Bearer token 请求不需要 CSRF。
+- 如果请求带有 `Authorization` 头，则只按 Bearer token 校验，不会回退到 Cookie 会话。
+- 会话处于 `must_change_password=true` 时，访问 `GET /api/images`、`DELETE /api/images/*path`、`POST /upload` 返回 `403` 和 `{"error":"password_change_required"}`。
 - `GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
+
+
+## 会话与账户
+
+Web 管理界面使用账号密码登录，默认账号 `admin`，初始密码为空，首次登录后必须修改密码（8–128 个字符）。密码以 Argon2id 哈希保存在 `data/auth.json`（可用 `RUST_IMG_SERVER_AUTH_FILE` 覆盖；不能放在公开的 `uploads/` 下）。
+
+### `GET /api/session`
+
+读取当前 Cookie 会话（Cookie 名 `img_server_session`，`Path=/; HttpOnly; SameSite=Strict; Max-Age=86400`，`RUST_IMG_SERVER_COOKIE_SECURE=true` 时带 `Secure`）。
+
+成功响应 `200 OK`：
+
+```json
+{"username":"admin","must_change_password":true,"csrf_token":"..."}
+```
+
+无会话、会话过期或已登出返回 `401 Unauthorized`。
+
+### `POST /api/session`
+
+请求体：
+
+```json
+{"username":"admin","password":""}
+```
+
+- 初次登录且尚未设置密码时允许空密码；设置密码后空密码返回 `401`。
+- 成功返回 `200 OK`、`Set-Cookie: img_server_session=...` 及与 `GET /api/session` 相同结构的 JSON；首次登录时 `must_change_password` 为 `true`。
+- 用户名或密码错误返回 `401`；JSON 非法或超过 16 KiB 返回 `400`/`413`；连续登录失败达到限制返回 `429` 并带 `Retry-After` 头。
+
+### `POST /api/session/password`
+
+需要会话 Cookie 和非安全方法 `X-CSRF-Token`。请求体：
+
+```json
+{"current_password":"","new_password":"new-password-123"}
+```
+
+- 必须改密阶段允许 `current_password` 为空字符串；正常修改密码时必须提供正确的当前密码。
+- 新密码长度 8–128 个字符且不能与当前密码相同。
+- 成功返回 `200 OK`、新的会话 Cookie 和 JSON（`must_change_password=false`）；旧会话立即失效。
+- `400`：当前密码错误/新密码不合规；`401`：会话无效；`403`：缺失或错误 CSRF；`500`：状态文件写入失败。
+
+### `DELETE /api/session`
+
+需要会话 Cookie 和 `X-CSRF-Token`。删除当前会话，返回 `204 No Content` 并清除 Cookie（`Max-Age=0`）。
 
 ## 健康检查
 
@@ -111,7 +159,7 @@ Content-Type: application/json
 
 ### `GET /api/images`
 
-需要 `Authorization: Bearer <token>`，返回 `uploads/` 下的图片列表（只包含 png/webp/jpg/jpeg/gif 普通文件，忽略符号链接和非图片文件），按修改时间倒序、路径升序排序；`uploads/` 目录不存在时返回空列表。
+需要 `Authorization: Bearer <token>` 或有效会话 Cookie；返回 `uploads/` 下的图片列表（只包含 png/webp/jpg/jpeg/gif 普通文件，忽略符号链接和非图片文件），按修改时间倒序、路径升序排序；`uploads/` 目录不存在时返回空列表。
 
 成功响应 `200 OK`：
 
@@ -133,7 +181,7 @@ Content-Type: application/json
 
 ### `DELETE /api/images/*path`
 
-需要 `Authorization: Bearer <token>`。`path` 为 `uploads/` 下的相对路径（例如 `2026/12/18/xxx.png`），只允许删除受支持的普通图片文件：
+需要 `Authorization: Bearer <token>` 或有效会话 Cookie（Cookie 会话需 `X-CSRF-Token`）。`path` 为 `uploads/` 下的相对路径（例如 `2026/12/18/xxx.png`），只允许删除受支持的普通图片文件：
 
 - 成功返回 `204 No Content`，并尝试清理空的日期子目录（不删除 `uploads/` 根目录）。
 - `404 Not Found`：文件不存在、非图片扩展名、是目录或符号链接，或路径包含 `..` / 非法路径组件。

@@ -12,9 +12,12 @@ services:
     environment:
       UPLOAD_TOKEN: "${UPLOAD_TOKEN:-}"
       UPLOAD_TOKEN_FILE: "${UPLOAD_TOKEN_FILE:-}"
+      RUST_IMG_SERVER_AUTH_FILE: "${RUST_IMG_SERVER_AUTH_FILE:-/opt/work/data/auth.json}"
+      RUST_IMG_SERVER_COOKIE_SECURE: "${RUST_IMG_SERVER_COOKIE_SECURE:-false}"
     volumes:
       # 持久化数据直接 bind mount 到宿主机目录，禁止命名卷。
       - "${RUST_IMG_SERVER_DATA_DIR:-./uploads}:/opt/work/uploads"
+      - "${RUST_IMG_SERVER_STATE_DIR:-./data}:/opt/work/data"
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777

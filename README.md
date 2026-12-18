@@ -4,7 +4,7 @@
 
 当前版本：`v1.3.0`。
 
-一个单文件 Rust/axum 图片上传与读取服务：`POST /upload` 校验 token 后接收 base64 图片并落盘，`GET /uploads/*path` 公开流式返回图片；内置 `/` Web 管理界面用于浏览、复制链接、上传和删除图片。
+一个单文件 Rust/axum 图片上传与读取服务：`POST /upload` 校验 token 后接收 base64 图片并落盘，`GET /uploads/*path` 公开流式返回图片；内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）用于浏览、复制链接、上传和删除图片。
 
 - 接口参考：[docs/api.md](docs/api.md)
 - 设计说明：[docs/design.md](docs/design.md)
@@ -15,15 +15,18 @@
 
 | 变量 | 说明 | 默认值 |
 | --- | --- | --- |
-| `UPLOAD_TOKEN` | 上传接口鉴权 token，必填；仅允许可打印 ASCII，缺失/空白时启动失败 | 无 |
-| `UPLOAD_TOKEN_FILE` | 从文件读取上传 token；设置后优先于 `UPLOAD_TOKEN` | 无 |
+| `UPLOAD_TOKEN` | 接口 Bearer 鉴权 token，必填；仅允许可打印 ASCII，缺失/空白时启动失败 | 无 |
+| `UPLOAD_TOKEN_FILE` | 从文件读取接口 token；设置后优先于 `UPLOAD_TOKEN` | 无 |
+| `RUST_IMG_SERVER_AUTH_FILE` | 账号状态文件（保存 Argon2id 密码哈希），不能放在公开的 `uploads/` 下 | `data/auth.json` |
+| `RUST_IMG_SERVER_COOKIE_SECURE` | 设为 `true` 时会话 Cookie 增加 `Secure`（HTTPS 反代场景）；直接 HTTP 保持 `false` | `false` |
+| `RUST_IMG_SERVER_STATE_DIR` | Compose 宿主机账号状态目录（bind mount 到容器 `/opt/work/data`） | `./data` |
 | `RUST_IMG_SERVER_BIND_ADDR` | Compose 宿主机监听地址 | `127.0.0.1` |
 | `RUST_IMG_SERVER_PORT` | Compose 宿主机端口 | `3000` |
 | `RUST_IMG_SERVER_DATA_DIR` | 宿主机上传数据目录（bind mount 到容器 `/opt/work/uploads`） | `./uploads` |
 | `RUST_IMG_SERVER_MEM_LIMIT` | Compose 内存限制 | `1g` |
 | `RUST_IMG_SERVER_CPUS` | Compose CPU 限制 | `2.0` |
 
-`POST /upload` 与 `/api/images` 管理接口使用 `Authorization: Bearer <token>`；`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
+`POST /upload`、`/api/images`、`DELETE /api/images/*path` 同时支持原有 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）；现有 Bearer 调用方式保持不变。`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
 
 > 上传接口只限制请求大小和并发；per-IP 速率限制、磁盘配额和请求总超时建议放在 TLS 反向代理层配置。公网部署不要把 3000 端口直接暴露到公网。
 
@@ -38,15 +41,17 @@
 
 ## Web 管理界面
 
-浏览器访问 `http://127.0.0.1:3000/`（或部署后的实际地址），输入服务配置的 `UPLOAD_TOKEN` 即可管理已上传图片：
+浏览器访问 `http://127.0.0.1:3000/`（或部署后的实际地址），使用账号密码登录管理界面：
 
+- 默认账号 `admin`，**初始密码为空**；首次登录后必须设置新密码（8–128 个字符），设置前不能访问图片管理功能
+- 密码使用 Argon2id 哈希并保存在持久化状态文件 `data/auth.json`（容器内 `/opt/work/data/auth.json`，需挂载状态目录）
+- 登录后使用 `HttpOnly` + `SameSite=Strict` 会话 Cookie，非 GET 请求自动附带 CSRF token；可在顶栏修改密码或退出登录
 - 缩略图网格浏览、按路径搜索、新窗口打开原图
 - 复制图片的绝对访问 URL
 - 拖拽或选择多张图片依次上传（PNG / WebP / JPG / GIF，单张 ≤ 7 MiB）
-- 删除图片（带确认提示）
-- 令牌仅保存在当前标签页 `sessionStorage`，收到 `401` 会清除令牌并回到登录界面
+- 删除图片（带确认提示）；Cookie 会话收到 `401` 回到登录页，收到 `403 password_change_required` 进入强制改密页
 
-管理界面和静态资源已内嵌在二进制中，不需要额外的 Node 构建链或静态文件服务。静态页面本身公开但不包含图片数据；`GET /api/images`、`DELETE /api/images/*path` 需要 Bearer token。删除只允许 `uploads/` 下的普通图片文件，拒绝路径穿越、目录和符号链接。
+管理界面和静态资源已内嵌在二进制中，不需要额外的 Node 构建链或静态文件服务。静态页面本身公开但不包含图片数据；`GET /api/images`、`DELETE /api/images/*path` 同时支持会话 Cookie 和原有 Bearer token。删除只允许 `uploads/` 下的普通图片文件，拒绝路径穿越、目录和符号链接。租用/忘记密码时停止容器并删除状态目录中的 `auth.json` 即可重置为初始空密码。
 
 ## 快速开始（Docker Compose + GHCR）
 
@@ -60,11 +65,12 @@ chmod 600 .env
 # 编辑 .env：
 #   UPLOAD_TOKEN=<openssl rand -hex 32 生成的 token>
 #   RUST_IMG_SERVER_DATA_DIR=/srv/rust-img-server/uploads
+#   RUST_IMG_SERVER_STATE_DIR=/srv/rust-img-server/data
 
-# 数据目录属主匹配容器内 UID/GID 1000:1000
-sudo mkdir -p /srv/rust-img-server/uploads
-sudo chown 1000:1000 /srv/rust-img-server/uploads
-sudo chmod 755 /srv/rust-img-server/uploads
+# 数据目录与账号状态目录属主匹配容器内 UID/GID 1000:1000
+sudo mkdir -p /srv/rust-img-server/uploads /srv/rust-img-server/data
+sudo chown 1000:1000 /srv/rust-img-server/uploads /srv/rust-img-server/data
+sudo chmod 755 /srv/rust-img-server/uploads /srv/rust-img-server/data
 
 docker compose pull
 docker compose up -d
