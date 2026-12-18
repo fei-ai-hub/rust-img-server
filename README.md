@@ -90,6 +90,11 @@ cargo clippy --bin img-server -- -D warnings
 cargo test --bin img-server
 cargo build --release
 
+# 端到端 HTTP 测试（真实启动进程，覆盖登录/强制改密/上传/读取/删除与 token 兼容）
+make test-e2e
+# 或构建后运行：
+python3 scripts/e2e_test.py --build
+
 # 或使用 Makefile
 make check
 ```

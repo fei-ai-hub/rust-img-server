@@ -55,8 +55,10 @@ curl -fsS http://127.0.0.1:3000/readyz | grep -q '"status":"ready"' || fail "rea
 curl -fsS http://127.0.0.1:3000/healthz | grep -q '"status":"ok"' || fail "healthz not ok"
 
 # 管理界面与受保护的管理 API
-curl -fsS http://127.0.0.1:3000/ | grep -q 'id="image-grid"' || fail "web UI not served"
-curl -fsS http://127.0.0.1:3000/assets/app.js | grep -q 'img-server-token' || fail "app.js not served"
+curl -fsS http://127.0.0.1:3000/ | grep -q 'id="login-form"' || fail "web UI not served"
+curl -fsS http://127.0.0.1:3000/assets/app.js | grep -q '/api/session' || fail "app.js not served"
+code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/session)
+[ "$code" = "401" ] || fail "expected 401 for unauthenticated session info, got $code"
 code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/images)
 [ "$code" = "401" ] || fail "expected 401 for unauthenticated image list, got $code"
 

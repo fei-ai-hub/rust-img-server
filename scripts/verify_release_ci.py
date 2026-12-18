@@ -4,7 +4,7 @@
 Used by the release gate workflows before creating a Release or publishing an
 image. It requires the latest push run of the project CI workflow on the target
 branch for the exact commit to be completed with conclusion "success", and all
-required jobs (test, docker-build-amd64, docker-build-arm64) to have succeeded.
+required jobs (test, e2e, docker-build-amd64, docker-build-arm64) to have succeeded.
 """
 
 import argparse
@@ -45,7 +45,7 @@ def main():
     parser.add_argument("--workflow", default=".github/workflows/ci.yml")
     parser.add_argument(
         "--required-jobs",
-        default="test,docker-build-amd64,docker-build-arm64",
+        default="test,e2e,docker-build-amd64,docker-build-arm64",
         help="comma-separated CI job names that must all have succeeded",
     )
     parser.add_argument(
