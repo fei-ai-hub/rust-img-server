@@ -1,20 +1,49 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.99.0-bookworm AS build
+# 构建阶段固定在构建机平台（CI 为 linux/amd64）：amd64 原生编译，arm64 用交叉工具链原生编译，
+# 避免在 QEMU 模拟下运行 rustc（这是多架构构建耗时 ~10 分钟的主要原因）。
+FROM --platform=$BUILDPLATFORM rust:1.99.0-bookworm AS build
 
 WORKDIR /src
 
 ARG VERSION=v1.2.0
-ARG TARGETOS=linux
+ARG BUILDARCH
 ARG TARGETARCH
+ARG TARGETOS=linux
 
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY rust-toolchain.toml ./
+
+RUN set -eux; \
+    if [ "$BUILDARCH" != "$TARGETARCH" ]; then \
+        case "$TARGETARCH" in \
+            arm64) \
+                apt-get update; \
+                apt-get install -y --no-install-recommends \
+                    gcc-aarch64-linux-gnu libc6-dev-arm64-cross; \
+                rm -rf /var/lib/apt/lists/*; \
+                rustup target add aarch64-unknown-linux-gnu; \
+                ;; \
+            *) \
+                echo "unsupported cross build: $BUILDARCH -> $TARGETARCH" >&2; \
+                exit 1; \
+                ;; \
+        esac; \
+    fi
+
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin img-server \
-    && cp target/release/img-server /usr/local/bin/img-server
+    set -eux; \
+    if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
+        cargo build --release --locked --bin img-server; \
+        cp target/release/img-server /out-img-server; \
+    else \
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            cargo build --release --locked --target aarch64-unknown-linux-gnu --bin img-server; \
+        cp target/aarch64-unknown-linux-gnu/release/img-server /out-img-server; \
+    fi
 
 FROM debian:bookworm-slim
 
@@ -30,7 +59,7 @@ RUN apt-get update \
 
 WORKDIR /opt/work
 
-COPY --from=build --chown=1000:1000 /usr/local/bin/img-server /opt/work/img-server
+COPY --from=build --chown=1000:1000 /out-img-server /opt/work/img-server
 
 USER 1000:1000
 
