@@ -477,6 +477,118 @@ fn get_img_type(base64_img: &str) -> Result<String, String> {
     }
 }
 
+fn is_supported_image_path(path: &std::path::Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "png" | "webp" | "jpg" | "jpeg" | "gif"
+    )
+}
+
+#[derive(Debug, Serialize)]
+struct ImageItem {
+    path: String,
+    uri: String,
+    size: u64,
+    modified: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct ImageListResp {
+    items: Vec<ImageItem>,
+}
+
+async fn list_images_in(root: &std::path::Path) -> Result<Vec<ImageItem>, StatusCode> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut items = Vec::new();
+
+    while let Some(dir) = stack.pop() {
+        let mut entries = match fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            let file_type = entry
+                .file_type()
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !file_type.is_file() || !is_supported_image_path(&path) {
+                continue;
+            }
+
+            let metadata = entry
+                .metadata()
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let mut parts = Vec::new();
+            let mut valid = true;
+            for component in relative.components() {
+                match component {
+                    std::path::Component::Normal(part) => match part.to_str() {
+                        Some(part) => parts.push(part.to_string()),
+                        None => {
+                            valid = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid || parts.is_empty() {
+                continue;
+            }
+            let relative_path = parts.join("/");
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            items.push(ImageItem {
+                uri: format!("/uploads/{}", relative_path),
+                path: relative_path,
+                size: metadata.len(),
+                modified,
+            });
+        }
+    }
+
+    items.sort_by(|left, right| {
+        right
+            .modified
+            .cmp(&left.modified)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    Ok(items)
+}
+
+async fn list_images(_auth: UploadAuth) -> Result<Json<ImageListResp>, StatusCode> {
+    let items = list_images_in(std::path::Path::new("uploads")).await?;
+    Ok(Json(ImageListResp { items }))
+}
+
 async fn healthz() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok" }))
 }
@@ -501,6 +613,7 @@ async fn main() {
         .route("/", get(index_html))
         .route("/assets/app.css", get(app_css))
         .route("/assets/app.js", get(app_js))
+        .route("/api/images", get(list_images))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/upload", post(upload))
@@ -651,6 +764,7 @@ mod tests {
             .route("/", get(index_html))
             .route("/assets/app.css", get(app_css))
             .route("/assets/app.js", get(app_js))
+            .route("/api/images", get(list_images))
             .route("/healthz", get(healthz))
             .route("/readyz", get(readyz))
             .route("/upload", post(upload))
@@ -790,6 +904,88 @@ mod tests {
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "application/javascript; charset=utf-8"
         );
+    }
+
+    #[tokio::test]
+    async fn list_images_requires_auth() {
+        let request = Request::builder()
+            .method("GET")
+            .uri("/api/images")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/api/images")
+            .header(header::AUTHORIZATION, "Bearer wrong")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/api/images")
+            .header(header::AUTHORIZATION, "Basic secret")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn list_images_returns_supported_images_sorted_and_ignores_others() {
+        let dir = std::env::temp_dir().join(format!("img-server-list-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("2026/12/18")).await.unwrap();
+        let old = dir.join("2026/12/18/old.png");
+        let new = dir.join("2026/12/18/new.jpg");
+        let ignored = dir.join("2026/12/18/note.txt");
+        fs::write(&old, b"a").await.unwrap();
+        fs::write(&new, b"bb").await.unwrap();
+        fs::write(&ignored, b"ignored").await.unwrap();
+
+        use std::time::{Duration, SystemTime};
+        for (path, secs) in [(&old, 1000), (&new, 2000)] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        }
+
+        let items = list_images_in(&dir).await.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(),
+            vec!["2026/12/18/new.jpg", "2026/12/18/old.png"]
+        );
+        assert_eq!(items[0].uri, "/uploads/2026/12/18/new.jpg");
+        assert_eq!(items[0].modified, 2000);
+        assert_eq!(items[1].size, 1);
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_images_in_ignores_symlinks() {
+        let dir = std::env::temp_dir().join(format!("img-server-list-link-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let outside = dir.with_extension("outside.png");
+        fs::write(&outside, b"x").await.unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link.png")).unwrap();
+
+        assert!(list_images_in(&dir).await.unwrap().is_empty());
+        let _ = fs::remove_file(&outside).await;
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn list_images_in_missing_root_returns_empty() {
+        let missing = std::env::temp_dir().join(format!("img-server-missing-{}", Uuid::new_v4()));
+        assert!(list_images_in(&missing).await.unwrap().is_empty());
     }
 
     #[tokio::test]
