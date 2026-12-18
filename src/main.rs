@@ -5,7 +5,7 @@ use argon2::{
 use async_trait::async_trait;
 use axum::{
     body::{Bytes, Empty},
-    extract::{Extension, FromRequest, Path, RequestParts},
+    extract::{Extension, FromRequest, Path, Query, RequestParts},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method},
     response::IntoResponse,
     routing::{delete, get, post},
@@ -13,10 +13,13 @@ use axum::{
 };
 use chrono::Local;
 use hyper::{body::HttpBody, Body, Response, StatusCode};
+use image::codecs::jpeg::JpegEncoder;
+use rusqlite::{params, Connection};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::fs;
@@ -913,13 +916,79 @@ fn sanitize_upload_path(path: &str) -> Option<std::path::PathBuf> {
     Some(relative_path.to_path_buf())
 }
 
-async fn serve_image(Path(path): Path<String>) -> Response<Body> {
+async fn resolve_existing_upload_file(
+    root: &std::path::Path,
+    relative: &std::path::Path,
+) -> Result<PathBuf, StatusCode> {
+    let components: Vec<_> = relative.components().collect();
+    if components.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let mut current = root.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        current.push(part);
+        let metadata = match fs::symlink_metadata(&current).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        let file_type = metadata.file_type();
+        if index + 1 < components.len() {
+            if !file_type.is_dir() || file_type.is_symlink() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+        } else if !file_type.is_file() || file_type.is_symlink() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
+    Ok(current)
+}
+
+fn accepts_webp(headers: &HeaderMap) -> bool {
+    for value in headers.get_all(header::ACCEPT).iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for item in text.split(',') {
+            let mut parts = item.split(';');
+            let media = parts.next().unwrap_or_default().trim();
+            if !media.eq_ignore_ascii_case("image/webp") {
+                continue;
+            }
+            let mut quality = 1.0_f32;
+            for parameter in parts {
+                let Some((key, value)) = parameter.trim().split_once('=') else {
+                    continue;
+                };
+                if key.trim().eq_ignore_ascii_case("q") {
+                    if let Ok(parsed) = value.trim().parse::<f32>() {
+                        quality = parsed;
+                    }
+                }
+            }
+            if quality > 0.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn serve_image(
+    Extension(store): Extension<MediaStore>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Response<Body> {
     let relative_path = match sanitize_upload_path(strip_wildcard_prefix(&path)) {
         Some(path) => path,
         None => return not_found(),
     };
-
-    let full_path = std::path::Path::new("uploads").join(&relative_path);
+    let full_path = store.uploads_root.join(&relative_path);
     let metadata = match fs::metadata(&full_path).await {
         Ok(metadata) => metadata,
         Err(_) => return not_found(),
@@ -927,6 +996,36 @@ async fn serve_image(Path(path): Path<String>) -> Response<Body> {
     if !metadata.is_file() {
         return not_found();
     }
+
+    let extension = relative_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if accepts_webp(&headers) && matches!(extension.as_str(), "png" | "jpg" | "jpeg") {
+        if let Ok(webp_path) = store.cached_webp(relative_path.clone()).await {
+            if let Ok(bytes) = fs::read(&webp_path).await {
+                let mut response = Response::new(Body::from(bytes));
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
+                response.headers_mut().insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+                response.headers_mut().insert(
+                    HeaderName::from_static("vary"),
+                    HeaderValue::from_static("Accept"),
+                );
+                return response;
+            }
+        }
+    }
+
     let mut file = match fs::File::open(&full_path).await {
         Ok(file) => file,
         Err(_) => return not_found(),
@@ -970,6 +1069,10 @@ async fn serve_image(Path(path): Path<String>) -> Response<Body> {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    response.headers_mut().insert(
+        HeaderName::from_static("vary"),
+        HeaderValue::from_static("Accept"),
     );
     response
 }
@@ -1128,6 +1231,7 @@ fn decode_image(payload: &str, max: usize) -> Result<Vec<u8>, StatusCode> {
 }
 
 async fn upload(
+    Extension(store): Extension<MediaStore>,
     _auth: ApiAuth,
     _permit: UploadPermit,
     UploadBody(body): UploadBody,
@@ -1146,7 +1250,7 @@ async fn upload(
         .format("%Y-%m-%d")
         .to_string()
         .replace('-', "/");
-    let base_path = std::path::Path::new("uploads").join(&now);
+    let base_path = store.uploads_root.join(&now);
     fs::create_dir_all(&base_path).await.map_err(|error| {
         eprintln!(
             "failed to create upload directory {}: {}",
@@ -1162,7 +1266,17 @@ async fn upload(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let uri = format!("/uploads/{}/{}", now, file_name);
+    let relative = format!("{}/{}", now, file_name);
+    let store_for_index = store.clone();
+    let relative_for_index = relative.clone();
+    tokio::task::spawn_blocking(move || store_for_index.index_relative(&relative_for_index))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|error| {
+            eprintln!("failed to index uploaded image: {}", error);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let uri = format!("/uploads/{}", relative);
     Ok(Json(UploadResp { uri }))
 }
 
@@ -1194,19 +1308,694 @@ fn is_supported_image_path(path: &std::path::Path) -> bool {
     )
 }
 
+const DEFAULT_PAGE_SIZE: u32 = 24;
+const MAX_PAGE_SIZE: u32 = 100;
+const THUMBNAIL_MAX_SIDE: u32 = 480;
+const THUMBNAIL_JPEG_QUALITY: u8 = 75;
+const WEBP_QUALITY: f32 = 80.0;
+const TRANSFORM_CONCURRENCY: usize = 2;
+
 #[derive(Debug, Serialize)]
 struct ImageItem {
     path: String,
     uri: String,
+    thumbnail_uri: String,
     size: u64,
     modified: u64,
+}
+
+impl ImageItem {
+    fn new(path: String, size: u64, modified: u64) -> Self {
+        Self {
+            uri: format!("/uploads/{}", path),
+            thumbnail_uri: format!("/thumbnails/{}", path),
+            path,
+            size,
+            modified,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
 struct ImageListResp {
     items: Vec<ImageItem>,
+    total: u64,
+    page: u32,
+    page_size: u32,
+    total_pages: u32,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ImageListQuery {
+    page: Option<u32>,
+    page_size: Option<u32>,
+    q: Option<String>,
+}
+
+#[derive(Clone)]
+struct MediaStore {
+    uploads_root: Arc<PathBuf>,
+    db: Arc<std::sync::Mutex<Connection>>,
+    thumb_dir: Arc<PathBuf>,
+    webp_dir: Arc<PathBuf>,
+    transform_semaphore: Arc<Semaphore>,
+}
+
+fn configure_media_connection(conn: &Connection) -> Result<(), String> {
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|error| format!("failed to set sqlite busy timeout: {}", error))?;
+    let _: String = conn
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .map_err(|error| format!("failed to enable sqlite WAL: {}", error))?;
+    conn.execute_batch(
+        "PRAGMA synchronous=NORMAL;
+         CREATE TABLE IF NOT EXISTS images (
+             path TEXT PRIMARY KEY,
+             size INTEGER NOT NULL,
+             modified INTEGER NOT NULL,
+             format TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_images_order
+             ON images(modified DESC, path ASC);",
+    )
+    .map_err(|error| format!("failed to initialize sqlite schema: {}", error))?;
+    Ok(())
+}
+
+fn scan_upload_files(root: &std::path::Path) -> Result<Vec<(String, i64, i64, String)>, String> {
+    let mut result = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("failed to read {}: {}", dir.display(), error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("failed to read dir entry: {}", error))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("failed to read file type: {}", error))?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !file_type.is_file() || !is_supported_image_path(&path) {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| format!("failed to strip upload root: {}", error))?;
+            let mut parts = Vec::new();
+            let mut valid = true;
+            for component in relative.components() {
+                match component {
+                    std::path::Component::Normal(part) => match part.to_str() {
+                        Some(part) => parts.push(part.to_string()),
+                        None => {
+                            valid = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid || parts.is_empty() {
+                continue;
+            }
+            let relative_path = parts.join("/");
+            if sanitize_upload_path(&relative_path).is_none() {
+                continue;
+            }
+            let metadata = entry
+                .metadata()
+                .map_err(|error| format!("failed to read metadata: {}", error))?;
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs() as i64)
+                .unwrap_or(0);
+            let format = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            result.push((relative_path, metadata.len() as i64, modified, format));
+        }
+    }
+    Ok(result)
+}
+
+impl MediaStore {
+    fn open(
+        uploads_root: PathBuf,
+        db_path: PathBuf,
+        thumb_dir: PathBuf,
+        webp_dir: PathBuf,
+    ) -> Result<Self, String> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    format!(
+                        "failed to create media db directory {}: {}",
+                        parent.display(),
+                        error
+                    )
+                })?;
+            }
+        }
+        std::fs::create_dir_all(&thumb_dir).map_err(|error| {
+            format!(
+                "failed to create thumbnail directory {}: {}",
+                thumb_dir.display(),
+                error
+            )
+        })?;
+        std::fs::create_dir_all(&webp_dir).map_err(|error| {
+            format!(
+                "failed to create webp directory {}: {}",
+                webp_dir.display(),
+                error
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&db_path)
+                .map_err(|error| {
+                    format!(
+                        "failed to create media db file {}: {}",
+                        db_path.display(),
+                        error
+                    )
+                })?;
+        }
+        let conn = Connection::open(&db_path)
+            .map_err(|error| format!("failed to open media db {}: {}", db_path.display(), error))?;
+        configure_media_connection(&conn)?;
+        let store = Self {
+            uploads_root: Arc::new(uploads_root),
+            db: Arc::new(std::sync::Mutex::new(conn)),
+            thumb_dir: Arc::new(thumb_dir),
+            webp_dir: Arc::new(webp_dir),
+            transform_semaphore: Arc::new(Semaphore::new(TRANSFORM_CONCURRENCY)),
+        };
+        if store.uploads_root.exists() {
+            store.reconcile()?;
+        }
+        Ok(store)
+    }
+
+    #[cfg(test)]
+    fn in_memory(
+        uploads_root: PathBuf,
+        thumb_dir: PathBuf,
+        webp_dir: PathBuf,
+    ) -> Result<Self, String> {
+        let conn = Connection::open_in_memory()
+            .map_err(|error| format!("failed to open in-memory media db: {}", error))?;
+        configure_media_connection(&conn)?;
+        Ok(Self {
+            uploads_root: Arc::new(uploads_root),
+            db: Arc::new(std::sync::Mutex::new(conn)),
+            thumb_dir: Arc::new(thumb_dir),
+            webp_dir: Arc::new(webp_dir),
+            transform_semaphore: Arc::new(Semaphore::new(TRANSFORM_CONCURRENCY)),
+        })
+    }
+
+    fn reconcile(&self) -> Result<(), String> {
+        let live = scan_upload_files(&self.uploads_root)?;
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| "media db lock poisoned".to_string())?;
+        let tx = conn
+            .transaction()
+            .map_err(|error| format!("failed to start sqlite transaction: {}", error))?;
+        let mut existing: HashMap<String, (i64, i64, String)> = HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT path, size, modified, format FROM images")
+                .map_err(|error| format!("failed to query images: {}", error))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                        ),
+                    ))
+                })
+                .map_err(|error| format!("failed to read images: {}", error))?;
+            for row in rows {
+                let (path, value) =
+                    row.map_err(|error| format!("failed to read row: {}", error))?;
+                existing.insert(path, value);
+            }
+        }
+        let mut live_set = HashSet::new();
+        for (path, size, modified, format) in &live {
+            live_set.insert(path.clone());
+            let changed = existing
+                .get(path)
+                .map(|(old_size, old_modified, old_format)| {
+                    old_size != size || old_modified != modified || old_format != format
+                })
+                .unwrap_or(true);
+            if changed {
+                tx.execute(
+                    "INSERT INTO images(path, size, modified, format)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(path) DO UPDATE SET
+                         size = excluded.size,
+                         modified = excluded.modified,
+                         format = excluded.format",
+                    params![path, size, modified, format],
+                )
+                .map_err(|error| format!("failed to upsert image {}: {}", path, error))?;
+            }
+        }
+        for path in existing.keys() {
+            if !live_set.contains(path) {
+                tx.execute("DELETE FROM images WHERE path = ?1", params![path])
+                    .map_err(|error| format!("failed to delete stale image {}: {}", path, error))?;
+            }
+        }
+        tx.commit()
+            .map_err(|error| format!("failed to commit reconcile: {}", error))?;
+        Ok(())
+    }
+
+    fn index_relative(&self, relative: &str) -> Result<(), String> {
+        let relative_path = sanitize_upload_path(relative)
+            .ok_or_else(|| format!("invalid upload path: {}", relative))?;
+        let full_path = self.uploads_root.join(&relative_path);
+        let metadata = std::fs::metadata(&full_path).map_err(|error| {
+            format!(
+                "failed to stat uploaded file {}: {}",
+                full_path.display(),
+                error
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(format!("uploaded path is not a file: {}", relative));
+        }
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        let format = relative_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "media db lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO images(path, size, modified, format)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(path) DO UPDATE SET
+                 size = excluded.size,
+                 modified = excluded.modified,
+                 format = excluded.format",
+            params![relative, metadata.len() as i64, modified, format],
+        )
+        .map_err(|error| format!("failed to index uploaded image {}: {}", relative, error))?;
+        Ok(())
+    }
+
+    fn remove_relative(&self, relative: &str) {
+        if let Some(relative_path) = sanitize_upload_path(relative) {
+            if let Ok(conn) = self.db.lock() {
+                let _ = conn.execute("DELETE FROM images WHERE path = ?1", params![relative]);
+            }
+            let _ = std::fs::remove_file(cache_file_path(&self.thumb_dir, &relative_path, "jpg"));
+            let _ = std::fs::remove_file(cache_file_path(&self.webp_dir, &relative_path, "webp"));
+        }
+    }
+
+    fn query_images(&self, query: &ImageListQuery) -> Result<ImageListResp, String> {
+        let trimmed_q = query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let legacy = query.page.is_none() && query.page_size.is_none() && trimmed_q.is_none();
+        let page = query.page.unwrap_or(1).max(1);
+        let page_size = query
+            .page_size
+            .unwrap_or(DEFAULT_PAGE_SIZE)
+            .clamp(1, MAX_PAGE_SIZE);
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "media db lock poisoned".to_string())?;
+
+        let map_item = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ImageItem> {
+            Ok(ImageItem::new(
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0) as u64,
+                row.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        };
+
+        if legacy {
+            let mut stmt = conn
+                .prepare("SELECT path, size, modified FROM images ORDER BY modified DESC, path ASC")
+                .map_err(|error| format!("failed to prepare image query: {}", error))?;
+            let rows = stmt
+                .query_map([], map_item)
+                .map_err(|error| format!("failed to query images: {}", error))?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row.map_err(|error| format!("failed to read image: {}", error))?);
+            }
+            let total = items.len() as u64;
+            return Ok(ImageListResp {
+                total,
+                items,
+                page: 1,
+                page_size: total.min(u32::MAX as u64) as u32,
+                total_pages: if total == 0 { 0 } else { 1 },
+            });
+        }
+
+        let (total, items) = if let Some(q) = trimmed_q {
+            let pattern = format!("%{}%", escape_like(q));
+            let total: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM images WHERE path LIKE ?1 ESCAPE '\\'",
+                    params![pattern],
+                    |row| row.get(0),
+                )
+                .map_err(|error| format!("failed to count images: {}", error))?;
+            let offset = (page as i64 - 1) * page_size as i64;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT path, size, modified FROM images
+                     WHERE path LIKE ?1 ESCAPE '\\'
+                     ORDER BY modified DESC, path ASC LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(|error| format!("failed to prepare searched query: {}", error))?;
+            let rows = stmt
+                .query_map(params![pattern, page_size as i64, offset], map_item)
+                .map_err(|error| format!("failed to query searched images: {}", error))?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row.map_err(|error| format!("failed to read image: {}", error))?);
+            }
+            (total.max(0) as u64, items)
+        } else {
+            let total: i64 = conn
+                .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))
+                .map_err(|error| format!("failed to count images: {}", error))?;
+            let offset = (page as i64 - 1) * page_size as i64;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT path, size, modified FROM images
+                     ORDER BY modified DESC, path ASC LIMIT ?1 OFFSET ?2",
+                )
+                .map_err(|error| format!("failed to prepare paged query: {}", error))?;
+            let rows = stmt
+                .query_map(params![page_size as i64, offset], map_item)
+                .map_err(|error| format!("failed to query paged images: {}", error))?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row.map_err(|error| format!("failed to read image: {}", error))?);
+            }
+            (total.max(0) as u64, items)
+        };
+        let total_pages = if total == 0 {
+            0
+        } else {
+            total.div_ceil(page_size as u64) as u32
+        };
+        Ok(ImageListResp {
+            items,
+            total,
+            page,
+            page_size,
+            total_pages,
+        })
+    }
+
+    async fn cached_derived(
+        &self,
+        cache_dir: Arc<PathBuf>,
+        relative: PathBuf,
+        suffix: &'static str,
+        generator: fn(&std::path::Path, &std::path::Path) -> Result<(), String>,
+    ) -> Result<PathBuf, StatusCode> {
+        let cache_path = cache_file_path(&cache_dir, &relative, suffix);
+        let source_path = self.uploads_root.join(&relative);
+        let cache_check = cache_path.clone();
+        let source_check = source_path.clone();
+        let fresh =
+            tokio::task::spawn_blocking(move || cache_is_fresh(&cache_check, &source_check))
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if fresh {
+            return Ok(cache_path);
+        }
+        let _permit = self
+            .transform_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let cache_path_clone = cache_path.clone();
+        let source_clone = source_path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if cache_is_fresh(&cache_path_clone, &source_clone) {
+                return Ok(());
+            }
+            generator(&source_clone, &cache_path_clone)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        result.map_err(|error| {
+            eprintln!("image transform failed: {}", error);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        Ok(cache_path)
+    }
+
+    async fn cached_thumbnail(&self, relative: PathBuf) -> Result<PathBuf, StatusCode> {
+        self.cached_derived(
+            self.thumb_dir.clone(),
+            relative,
+            "jpg",
+            generate_thumbnail_file,
+        )
+        .await
+    }
+
+    async fn cached_webp(&self, relative: PathBuf) -> Result<PathBuf, StatusCode> {
+        self.cached_derived(self.webp_dir.clone(), relative, "webp", generate_webp_file)
+            .await
+    }
+}
+
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(character);
+            }
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn cache_file_path(
+    base_dir: &std::path::Path,
+    relative: &std::path::Path,
+    suffix: &str,
+) -> PathBuf {
+    let mut name = relative.to_string_lossy().replace('\\', "/");
+    name.push('.');
+    name.push_str(suffix);
+    base_dir.join(name)
+}
+
+fn cache_is_fresh(cache: &std::path::Path, source: &std::path::Path) -> bool {
+    let Ok(cache_meta) = std::fs::metadata(cache) else {
+        return false;
+    };
+    if cache_meta.len() == 0 {
+        return false;
+    }
+    let Ok(source_meta) = std::fs::metadata(source) else {
+        return false;
+    };
+    match (source_meta.modified(), cache_meta.modified()) {
+        (Ok(source_time), Ok(cache_time)) => cache_time >= source_time,
+        _ => false,
+    }
+}
+
+fn write_cache_file(dest: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "failed to create cache directory {}: {}",
+                parent.display(),
+                error
+            )
+        })?;
+    }
+    let file_name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cache");
+    let temp_path = dest.with_file_name(format!(".{}.{}.tmp", file_name, Uuid::new_v4()));
+    if let Err(error) = std::fs::write(&temp_path, bytes) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "failed to write cache temp file {}: {}",
+            temp_path.display(),
+            error
+        ));
+    }
+    if let Err(error) = std::fs::rename(&temp_path, dest) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "failed to replace cache file {}: {}",
+            dest.display(),
+            error
+        ));
+    }
+    Ok(())
+}
+
+fn flatten_to_rgb(image: &image::DynamicImage) -> image::RgbImage {
+    if image.color().has_alpha() {
+        let rgba = image.to_rgba8();
+        let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
+        for (x, y, pixel) in rgba.enumerate_pixels() {
+            let alpha = pixel[3] as u32;
+            let inverse = 255 - alpha;
+            let blend =
+                |channel: u8| -> u8 { ((channel as u32 * alpha + 255 * inverse) / 255) as u8 };
+            rgb.put_pixel(
+                x,
+                y,
+                image::Rgb([blend(pixel[0]), blend(pixel[1]), blend(pixel[2])]),
+            );
+        }
+        rgb
+    } else {
+        image.to_rgb8()
+    }
+}
+
+fn generate_thumbnail_file(source: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let bytes = std::fs::read(source)
+        .map_err(|error| format!("failed to read source {}: {}", source.display(), error))?;
+    let image = image::load_from_memory(&bytes)
+        .map_err(|error| format!("failed to decode source {}: {}", source.display(), error))?;
+    let thumbnail = if image.width() > THUMBNAIL_MAX_SIDE || image.height() > THUMBNAIL_MAX_SIDE {
+        image.thumbnail(THUMBNAIL_MAX_SIDE, THUMBNAIL_MAX_SIDE)
+    } else {
+        image
+    };
+    let rgb = flatten_to_rgb(&thumbnail);
+    let mut output = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut output, THUMBNAIL_JPEG_QUALITY);
+    encoder
+        .encode_image(&rgb)
+        .map_err(|error| format!("failed to encode thumbnail: {}", error))?;
+    write_cache_file(dest, &output)
+}
+
+fn generate_webp_file(source: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let bytes = std::fs::read(source)
+        .map_err(|error| format!("failed to read source {}: {}", source.display(), error))?;
+    let image = image::load_from_memory(&bytes)
+        .map_err(|error| format!("failed to decode source {}: {}", source.display(), error))?;
+    let output = if image.color().has_alpha() {
+        let rgba = image.to_rgba8();
+        let encoder = webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height());
+        encoder
+            .encode_simple(false, WEBP_QUALITY)
+            .map_err(|error| format!("failed to encode webp: {:?}", error))?
+    } else {
+        let rgb = image.to_rgb8();
+        let encoder = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height());
+        encoder
+            .encode_simple(false, WEBP_QUALITY)
+            .map_err(|error| format!("failed to encode webp: {:?}", error))?
+    };
+    let data: &[u8] = &output;
+    if data.is_empty() {
+        return Err("webp encoder produced empty output".to_string());
+    }
+    write_cache_file(dest, data)
+}
+
+async fn thumbnail_image(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Path(path): Path<String>,
+) -> Response<Body> {
+    let relative_path = match sanitize_upload_path(strip_wildcard_prefix(&path)) {
+        Some(path) => path,
+        None => return not_found(),
+    };
+    if !is_supported_image_path(&relative_path) {
+        return not_found();
+    }
+    if let Err(status) = resolve_existing_upload_file(&store.uploads_root, &relative_path).await {
+        return empty_response(status);
+    }
+    match store.cached_thumbnail(relative_path).await {
+        Ok(cache_path) => match fs::read(&cache_path).await {
+            Ok(bytes) => {
+                let mut response = Response::new(Body::from(bytes));
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+                response.headers_mut().insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, max-age=86400"),
+                );
+                response
+            }
+            Err(_) => empty_response(StatusCode::INTERNAL_SERVER_ERROR),
+        },
+        Err(status) => empty_response(status),
+    }
+}
+
+#[cfg(test)]
 async fn list_images_in(root: &std::path::Path) -> Result<Vec<ImageItem>, StatusCode> {
     let mut stack = vec![root.to_path_buf()];
     let mut items = Vec::new();
@@ -1275,12 +2064,7 @@ async fn list_images_in(root: &std::path::Path) -> Result<Vec<ImageItem>, Status
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|duration| duration.as_secs())
                 .unwrap_or(0);
-            items.push(ImageItem {
-                uri: format!("/uploads/{}", relative_path),
-                path: relative_path,
-                size: metadata.len(),
-                modified,
-            });
+            items.push(ImageItem::new(relative_path, metadata.len(), modified));
         }
     }
 
@@ -1293,9 +2077,16 @@ async fn list_images_in(root: &std::path::Path) -> Result<Vec<ImageItem>, Status
     Ok(items)
 }
 
-async fn list_images(_auth: ApiAuth) -> Result<Json<ImageListResp>, StatusCode> {
-    let items = list_images_in(std::path::Path::new("uploads")).await?;
-    Ok(Json(ImageListResp { items }))
+async fn list_images(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Query(query): Query<ImageListQuery>,
+) -> Result<Json<ImageListResp>, StatusCode> {
+    let response = store.query_images(&query).map_err(|error| {
+        eprintln!("failed to list images: {}", error);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(Json(response))
 }
 
 async fn delete_image_in(root: &std::path::Path, path: &str) -> Result<(), StatusCode> {
@@ -1303,32 +2094,7 @@ async fn delete_image_in(root: &std::path::Path, path: &str) -> Result<(), Statu
     if !is_supported_image_path(&relative) {
         return Err(StatusCode::NOT_FOUND);
     }
-    let components: Vec<_> = relative.components().collect();
-    if components.is_empty() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let mut full_path = root.to_path_buf();
-    for (index, component) in components.iter().enumerate() {
-        let std::path::Component::Normal(part) = component else {
-            return Err(StatusCode::NOT_FOUND);
-        };
-        full_path.push(part);
-        let metadata = match fs::symlink_metadata(&full_path).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(StatusCode::NOT_FOUND);
-            }
-            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-        };
-        let file_type = metadata.file_type();
-        if index + 1 < components.len() {
-            if !file_type.is_dir() || file_type.is_symlink() {
-                return Err(StatusCode::NOT_FOUND);
-            }
-        } else if !file_type.is_file() || file_type.is_symlink() {
-            return Err(StatusCode::NOT_FOUND);
-        }
-    }
+    let full_path = resolve_existing_upload_file(root, &relative).await?;
     match fs::remove_file(&full_path).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1349,12 +2115,21 @@ async fn delete_image_in(root: &std::path::Path, path: &str) -> Result<(), Statu
     Ok(())
 }
 
-async fn delete_image(_auth: ApiAuth, Path(path): Path<String>) -> Result<StatusCode, StatusCode> {
-    delete_image_in(
-        std::path::Path::new("uploads"),
-        strip_wildcard_prefix(&path),
-    )
-    .await?;
+async fn delete_image(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Path(path): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    let relative_input = strip_wildcard_prefix(&path).to_string();
+    delete_image_in(&store.uploads_root, &relative_input).await?;
+    if let Some(relative) = sanitize_upload_path(&relative_input) {
+        let store_for_cleanup = store.clone();
+        let relative_string = relative.to_string_lossy().into_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            store_for_cleanup.remove_relative(&relative_string);
+        })
+        .await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1390,6 +2165,23 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let db_path = std::env::var("RUST_IMG_SERVER_DB_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("data/images.db"));
+    let thumb_dir = std::env::var("RUST_IMG_SERVER_THUMB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("data/thumbnails"));
+    let webp_dir = std::env::var("RUST_IMG_SERVER_WEBP_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("data/webp"));
+    let media_store = match MediaStore::open(PathBuf::from("uploads"), db_path, thumb_dir, webp_dir)
+    {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("{}", error);
+            std::process::exit(1);
+        }
+    };
 
     let app = Router::new()
         .route("/", get(index_html))
@@ -1405,9 +2197,11 @@ async fn main() {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/upload", post(upload))
+        .route("/thumbnails/*path", get(thumbnail_image))
         .route("/uploads/*path", get(serve_image))
         .layer(AddExtensionLayer::new(token))
         .layer(AddExtensionLayer::new(auth_state))
+        .layer(AddExtensionLayer::new(media_store))
         .layer(AddExtensionLayer::new(UploadLimiter::new(
             MAX_CONCURRENT_UPLOADS,
         )));
@@ -1560,10 +2354,29 @@ mod tests {
         )
     }
 
+    fn test_media_store() -> MediaStore {
+        let base = std::env::temp_dir().join(format!("img-server-media-{}", Uuid::new_v4()));
+        MediaStore::in_memory(
+            PathBuf::from("uploads"),
+            base.join("thumbnails"),
+            base.join("webp"),
+        )
+        .expect("in-memory media store")
+    }
+
     fn app_with_token_and_limiter_and_auth(
         token: &str,
         limiter: UploadLimiter,
         auth_state: AuthState,
+    ) -> Router {
+        app_with_token_limiter_auth_media(token, limiter, auth_state, test_media_store())
+    }
+
+    fn app_with_token_limiter_auth_media(
+        token: &str,
+        limiter: UploadLimiter,
+        auth_state: AuthState,
+        media_store: MediaStore,
     ) -> Router {
         Router::new()
             .route("/", get(index_html))
@@ -1579,12 +2392,14 @@ mod tests {
             .route("/healthz", get(healthz))
             .route("/readyz", get(readyz))
             .route("/upload", post(upload))
+            .route("/thumbnails/*path", get(thumbnail_image))
             .route("/uploads/*path", get(serve_image))
             .layer(AddExtensionLayer::new(TokenConfig(Arc::new(
                 token.to_string(),
             ))))
             .layer(AddExtensionLayer::new(limiter))
             .layer(AddExtensionLayer::new(auth_state))
+            .layer(AddExtensionLayer::new(media_store))
     }
 
     #[test]
@@ -2978,5 +3793,493 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0], "auth.json");
         let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    fn sample_png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]));
+        let mut output = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut output, image::ImageFormat::Png)
+            .unwrap();
+        output.into_inner()
+    }
+
+    fn temp_media_store() -> (MediaStore, PathBuf) {
+        let base = std::env::temp_dir().join(format!("img-media-test-{}", Uuid::new_v4()));
+        let uploads = base.join("uploads");
+        std::fs::create_dir_all(&uploads).unwrap();
+        let store = MediaStore::open(
+            uploads.clone(),
+            base.join("images.db"),
+            base.join("thumbnails"),
+            base.join("webp"),
+        )
+        .unwrap();
+        (store, base)
+    }
+
+    #[tokio::test]
+    async fn sqlite_reconcile_paginates_searches_and_keeps_legacy_full_list() {
+        let base = std::env::temp_dir().join(format!("img-media-page-{}", Uuid::new_v4()));
+        let uploads = base.join("uploads");
+        let dir = uploads.join("2026/12/18");
+        fs::create_dir_all(&dir).await.unwrap();
+        use std::time::{Duration as StdDuration, SystemTime};
+        for index in 0..5u64 {
+            let name = if index == 2 {
+                "special_needle.png".to_string()
+            } else {
+                format!("image-{}.png", index)
+            };
+            let path = dir.join(&name);
+            fs::write(&path, sample_png(2, 2)).await.unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + StdDuration::from_secs(1000 + index))
+                .unwrap();
+        }
+        fs::write(dir.join("note.txt"), b"not image").await.unwrap();
+        let store = MediaStore::open(
+            uploads,
+            base.join("images.db"),
+            base.join("thumbnails"),
+            base.join("webp"),
+        )
+        .unwrap();
+
+        let legacy = store.query_images(&ImageListQuery::default()).unwrap();
+        assert_eq!(legacy.total, 5);
+        assert_eq!(legacy.items.len(), 5);
+        assert_eq!(legacy.items[0].path, "2026/12/18/image-4.png");
+        assert!(legacy.items[0].thumbnail_uri.starts_with("/thumbnails/"));
+        assert!(legacy.items[0].uri.starts_with("/uploads/"));
+
+        let page1 = store
+            .query_images(&ImageListQuery {
+                page: Some(1),
+                page_size: Some(2),
+                q: None,
+            })
+            .unwrap();
+        assert_eq!(page1.total, 5);
+        assert_eq!(page1.total_pages, 3);
+        assert_eq!(page1.page_size, 2);
+        assert_eq!(page1.items.len(), 2);
+        assert_eq!(page1.items[0].path, "2026/12/18/image-4.png");
+        assert_eq!(page1.items[1].path, "2026/12/18/image-3.png");
+
+        let page3 = store
+            .query_images(&ImageListQuery {
+                page: Some(3),
+                page_size: Some(2),
+                q: None,
+            })
+            .unwrap();
+        assert_eq!(page3.items.len(), 1);
+        assert_eq!(page3.items[0].path, "2026/12/18/image-0.png");
+
+        let search = store
+            .query_images(&ImageListQuery {
+                page: Some(1),
+                page_size: Some(24),
+                q: Some("needle".to_string()),
+            })
+            .unwrap();
+        assert_eq!(search.total, 1);
+        assert_eq!(search.items[0].path, "2026/12/18/special_needle.png");
+
+        let clamped = store
+            .query_images(&ImageListQuery {
+                page: Some(0),
+                page_size: Some(0),
+                q: None,
+            })
+            .unwrap();
+        assert_eq!(clamped.page, 1);
+        assert_eq!(clamped.page_size, 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(base.join("images.db"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn media_store_index_remove_and_cache_cleanup() {
+        let (store, base) = temp_media_store();
+        let relative = "2026/12/18/a.png";
+        let source = store.uploads_root.join(relative);
+        fs::create_dir_all(source.parent().unwrap()).await.unwrap();
+        fs::write(&source, sample_png(2, 2)).await.unwrap();
+        store.index_relative(relative).unwrap();
+        let listed = store.query_images(&ImageListQuery::default()).unwrap();
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.items[0].path, relative);
+
+        let thumb = cache_file_path(&store.thumb_dir, std::path::Path::new(relative), "jpg");
+        let webp = cache_file_path(&store.webp_dir, std::path::Path::new(relative), "webp");
+        fs::create_dir_all(thumb.parent().unwrap()).await.unwrap();
+        fs::create_dir_all(webp.parent().unwrap()).await.unwrap();
+        fs::write(&thumb, b"thumb").await.unwrap();
+        fs::write(&webp, b"webp").await.unwrap();
+        store.remove_relative(relative);
+        assert!(!thumb.exists());
+        assert!(!webp.exists());
+        assert_eq!(
+            store
+                .query_images(&ImageListQuery::default())
+                .unwrap()
+                .total,
+            0
+        );
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn http_images_pagination_and_search_use_sqlite() {
+        let (store, base) = temp_media_store();
+        let dir = store.uploads_root.join("2026/12/18");
+        fs::create_dir_all(&dir).await.unwrap();
+        for index in 0..3 {
+            let relative = format!("2026/12/18/file-{}.png", index);
+            let path = store.uploads_root.join(&relative);
+            fs::write(&path, sample_png(2, 2)).await.unwrap();
+            store.index_relative(&relative).unwrap();
+        }
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            test_auth_state(),
+            store,
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images?page=1&page_size=2&q=file-1")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["total"], 1);
+        assert_eq!(json["page_size"], 2);
+        assert_eq!(json["items"][0]["path"], "2026/12/18/file-1.png");
+        assert!(json["items"][0]["thumbnail_uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("/thumbnails/"));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["items"].as_array().unwrap().len(), 3);
+        assert_eq!(json["total"], 3);
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn thumbnail_requires_auth_caches_jpeg_and_cleans_on_delete() {
+        let (store, base) = temp_media_store();
+        let relative = "2026/12/18/big.png";
+        let source = store.uploads_root.join(relative);
+        fs::create_dir_all(source.parent().unwrap()).await.unwrap();
+        fs::write(&source, sample_png(900, 600)).await.unwrap();
+        store.index_relative(relative).unwrap();
+        let thumb_path = cache_file_path(&store.thumb_dir, std::path::Path::new(relative), "jpg");
+        let webp_path = cache_file_path(&store.webp_dir, std::path::Path::new(relative), "webp");
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            test_auth_state(),
+            store.clone(),
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/thumbnails/{}", relative))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/thumbnails/{}", relative))
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/jpeg"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert!(body.starts_with(&[0xFF, 0xD8]));
+        let thumb = image::load_from_memory(&body).unwrap();
+        assert!(thumb.width() <= THUMBNAIL_MAX_SIDE && thumb.height() <= THUMBNAIL_MAX_SIDE);
+        assert_eq!(thumb.width(), THUMBNAIL_MAX_SIDE);
+        assert!(thumb_path.exists());
+
+        // source updated -> regenerate
+        fs::write(&source, sample_png(100, 50)).await.unwrap();
+        use std::time::{Duration as StdDuration, SystemTime};
+        std::fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + StdDuration::from_secs(2_000_000_000))
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/thumbnails/{}", relative))
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let thumb = image::load_from_memory(&body).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (100, 50));
+
+        // WebP negotiation on original
+        let original = fs::read(&source).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/uploads/{}", relative))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            response.headers().get("vary").unwrap().to_str().unwrap(),
+            "Accept"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], original.as_slice());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/uploads/{}", relative))
+                    .header(header::ACCEPT, "image/webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/webp"
+        );
+        assert_eq!(
+            response.headers().get("vary").unwrap().to_str().unwrap(),
+            "Accept"
+        );
+        let webp_body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert!(webp_body.len() >= 12);
+        assert_eq!(&webp_body[0..4], b"RIFF");
+        assert_eq!(&webp_body[8..12], b"WEBP");
+        assert!(webp_path.exists());
+
+        for accept in ["*/*", "image/webp;q=0", "image/png,image/*;q=0.8"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/uploads/{}", relative))
+                        .header(header::ACCEPT, accept)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                "image/png"
+            );
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            assert_eq!(&body[..], original.as_slice());
+        }
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/images/{}", relative))
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(!thumb_path.exists());
+        assert!(!webp_path.exists());
+        assert_eq!(
+            store
+                .query_images(&ImageListQuery::default())
+                .unwrap()
+                .total,
+            0
+        );
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn webp_conversion_skips_gif_existing_webp_and_falls_back_on_cache_error() {
+        let (store, base) = temp_media_store();
+        let gif_relative = "2026/12/18/anim.gif";
+        let gif_path = store.uploads_root.join(gif_relative);
+        fs::create_dir_all(gif_path.parent().unwrap())
+            .await
+            .unwrap();
+        let gif_bytes = base64::decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==").unwrap();
+        fs::write(&gif_path, &gif_bytes).await.unwrap();
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            test_auth_state(),
+            store.clone(),
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/uploads/{}", gif_relative))
+                    .header(header::ACCEPT, "image/webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/gif"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], gif_bytes.as_slice());
+
+        let webp_relative = "2026/12/18/already.webp";
+        let already = webp::Encoder::from_rgb(&[255, 0, 0], 1, 1)
+            .encode_simple(false, 80.0)
+            .unwrap();
+        let already_bytes: &[u8] = &already;
+        let webp_path = store.uploads_root.join(webp_relative);
+        fs::write(&webp_path, already_bytes).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/uploads/{}", webp_relative))
+                    .header(header::ACCEPT, "image/webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/webp"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], already_bytes);
+
+        // cache directory blocked by a file -> fall back to original png
+        let blocker = base.join("blocked-webp");
+        fs::write(&blocker, b"not a dir").await.unwrap();
+        let bad_store = MediaStore::in_memory(
+            store.uploads_root.as_ref().clone(),
+            base.join("thumbnails"),
+            blocker,
+        )
+        .unwrap();
+        let png_relative = "2026/12/18/fail.png";
+        let png_path = store.uploads_root.join(png_relative);
+        let png_bytes = sample_png(4, 4);
+        fs::write(&png_path, &png_bytes).await.unwrap();
+        let bad_app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            test_auth_state(),
+            bad_store,
+        );
+        let response = bad_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/uploads/{}", png_relative))
+                    .header(header::ACCEPT, "image/webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], png_bytes.as_slice());
+        let _ = fs::remove_dir_all(&base).await;
     }
 }

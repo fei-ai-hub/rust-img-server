@@ -3,20 +3,25 @@
 
 Covers health checks, embedded web UI/static assets, account login/forced password
 change/session/CSRF/logout flows, Bearer UPLOAD_TOKEN compatibility, upload/list/
-delete image behavior, persistence across restart, login rate limiting and
-fail-fast startup on a corrupted auth state file.
+delete image behavior, SQLite pagination/search, server-side thumbnails, WebP
+content negotiation on original images, persistence across restart, login rate
+limiting and fail-fast startup on a corrupted auth state file.
 """
 
 import argparse
+import base64
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import quote
 
 HOST = "127.0.0.1"
 PORT = 3000
@@ -174,6 +179,35 @@ def create_upload(client, token=None, cookie_csrf=None):
     )
 
 
+def make_png(width, height):
+    def chunk(tag, data):
+        checksum = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", checksum)
+
+    row = b"\x00" + bytes([20, 120, 220]) * width
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(row * height))
+        + chunk(b"IEND", b"")
+    )
+
+
+def upload_png(client, width, height):
+    raw = make_png(width, height)
+    data_url = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+    response = client.request(
+        "POST",
+        "/upload",
+        {"base64_img": data_url},
+        auth=f"Bearer {UPLOAD_TOKEN}",
+    )
+    expect_status(response, 200, f"upload {width}x{height} png")
+    uri = response.json()["uri"]
+    return uri[len("/uploads/"):], raw
+
+
 def login(client, username="admin", password=""):
     return client.request(
         "POST", "/api/session", {"username": username, "password": password}
@@ -217,6 +251,9 @@ def check_static_and_health():
     expect("X-CSRF-Token" in js, "app.js sends CSRF header")
     expect("sessionStorage" not in js, "app.js must not store token in sessionStorage")
     expect("UPLOAD_TOKEN" not in js, "app.js must not reference static token")
+    expect("/thumbnails/" in js, "app.js uses server-side thumbnails")
+    expect("page_size" in js, "app.js sends pagination parameters")
+    expect('id="pagination"' in html, "index contains pagination controls")
 
     response = client.request("GET", "/assets/app.css")
     expect_status(response, 200, "app.css")
@@ -442,6 +479,192 @@ def check_bearer_compatibility_and_images(client, csrf):
     return rel2
 
 
+def check_pagination_thumbnails_and_webp():
+    client = Client()
+    response = login(client, "admin", "newpass123")
+    expect_status(response, 200, "login for pagination checks")
+    bearer = Client()
+
+    paths = []
+    for _ in range(25):
+        rel, _raw = upload_png(bearer, 2, 2)
+        paths.append(rel)
+    large_rel, large_raw = upload_png(bearer, 600, 400)
+
+    response = bearer.request(
+        "GET",
+        "/api/images?page=1&page_size=24",
+        auth=f"Bearer {UPLOAD_TOKEN}",
+    )
+    expect_status(response, 200, "paged image list")
+    first = response.json()
+    expect(first["page"] == 1, "paged image list page number")
+    expect(first["page_size"] == 24, "paged image list page size")
+    expect(len(first["items"]) == 24, "paged image list returns one page")
+    expect(first["total"] >= 26, "paged image list total")
+    expect(
+        first["total_pages"] == (first["total"] + 23) // 24,
+        "paged image list total pages",
+    )
+    for item in first["items"]:
+        expect(
+            item.get("thumbnail_uri") == "/thumbnails/" + item["path"],
+            "image item includes thumbnail_uri",
+        )
+    page1_paths = {item["path"] for item in first["items"]}
+
+    response = bearer.request(
+        "GET",
+        "/api/images?page=2&page_size=24",
+        auth=f"Bearer {UPLOAD_TOKEN}",
+    )
+    expect_status(response, 200, "second image page")
+    second = response.json()
+    expect(
+        len(second["items"]) == first["total"] - 24,
+        "second page contains remaining items",
+    )
+    expect(
+        not page1_paths.intersection(item["path"] for item in second["items"]),
+        "pages do not repeat items",
+    )
+
+    response = bearer.request(
+        "GET",
+        "/api/images?page=1&page_size=1000",
+        auth=f"Bearer {UPLOAD_TOKEN}",
+    )
+    expect_status(response, 200, "page size clamped")
+    expect(response.json()["page_size"] == 100, "page size upper bound is 100")
+
+    response = bearer.request(
+        "GET", "/api/images", auth=f"Bearer {UPLOAD_TOKEN}"
+    )
+    expect_status(response, 200, "legacy image list without params")
+    legacy = response.json()
+    expect(
+        len(legacy["items"]) == legacy["total"],
+        "legacy image list still returns all items",
+    )
+
+    response = bearer.request(
+        "GET",
+        f"/api/images?page=1&page_size=24&q={quote(large_rel, safe='')}",
+        auth=f"Bearer {UPLOAD_TOKEN}",
+    )
+    expect_status(response, 200, "searched image list")
+    searched = response.json()
+    expect(searched["total"] == 1, "path search returns one match")
+    expect(searched["items"][0]["path"] == large_rel, "path search match")
+
+    response = bearer.request(
+        "GET",
+        "/api/images?page=1&page_size=24&q=no-such-image-xyz",
+        auth=f"Bearer {UPLOAD_TOKEN}",
+    )
+    expect_status(response, 200, "empty search result")
+    expect(response.json()["total"] == 0, "search without match returns zero")
+    expect(response.json()["items"] == [], "search without match has no items")
+
+    # Thumbnails require auth and return JPEG; traversal and symlinks are rejected
+    response = bearer.request("GET", f"/thumbnails/{large_rel}")
+    expect_status(response, 401, "thumbnail requires auth")
+    response = bearer.request(
+        "GET",
+        "/thumbnails/%2e%2e/Cargo.toml",
+        auth=f"Bearer {UPLOAD_TOKEN}",
+    )
+    expect_status(response, 404, "thumbnail traversal rejected")
+
+    response = bearer.request(
+        "GET",
+        f"/thumbnails/{large_rel}",
+        auth=f"Bearer {UPLOAD_TOKEN}",
+    )
+    expect_status(response, 200, "thumbnail generated via bearer")
+    expect(
+        response.header("Content-Type") == "image/jpeg",
+        "thumbnail content type is image/jpeg",
+    )
+    expect(response.body[:2] == b"\xff\xd8", "thumbnail is JPEG bytes")
+    expect(
+        response.header("Cache-Control") == "private, max-age=86400",
+        "thumbnail cache header present",
+    )
+    response = client.request("GET", f"/thumbnails/{large_rel}")
+    expect_status(response, 200, "thumbnail served via session cookie")
+
+    # Original image content negotiation
+    response = client.request("GET", f"/uploads/{large_rel}")
+    expect_status(response, 200, "original png without Accept")
+    expect(
+        response.header("Content-Type") == "image/png",
+        "default original stays image/png",
+    )
+    expect(response.body == large_raw, "default original returns raw bytes")
+    expect(response.header("Vary") == "Accept", "original varies on Accept")
+
+    response = client.request(
+        "GET", f"/uploads/{large_rel}", headers={"Accept": "image/webp"}
+    )
+    expect_status(response, 200, "original with Accept image/webp")
+    expect(
+        response.header("Content-Type") == "image/webp",
+        "Accept image/webp returns webp",
+    )
+    expect(
+        response.body[:4] == b"RIFF" and response.body[8:12] == b"WEBP",
+        "webp response is RIFF WEBP",
+    )
+    expect(response.header("Vary") == "Accept", "webp response varies on Accept")
+
+    response = client.request(
+        "GET",
+        f"/uploads/{large_rel}",
+        headers={"Accept": "image/avif,image/webp,*/*;q=0.8"},
+    )
+    expect_status(response, 200, "browser style Accept with webp")
+    expect(
+        response.header("Content-Type") == "image/webp",
+        "browser Accept chooses webp",
+    )
+
+    for accept in ["*/*", "image/webp;q=0", "image/png,image/*;q=0.8"]:
+        response = client.request(
+            "GET", f"/uploads/{large_rel}", headers={"Accept": accept}
+        )
+        expect_status(response, 200, f"original with Accept {accept}")
+        expect(
+            response.header("Content-Type") == "image/png",
+            f"Accept {accept} keeps original png",
+        )
+        expect(
+            response.body == large_raw,
+            f"Accept {accept} returns original bytes",
+        )
+
+    # Deleting an image removes it from SQLite and invalidates its thumbnail
+    removed_rel = paths[0]
+    response = bearer.request(
+        "GET", f"/thumbnails/{removed_rel}", auth=f"Bearer {UPLOAD_TOKEN}"
+    )
+    expect_status(response, 200, "thumbnail before delete")
+    response = bearer.request(
+        "DELETE",
+        f"/api/images/{removed_rel}",
+        auth=f"Bearer {UPLOAD_TOKEN}",
+    )
+    expect_status(response, 204, "delete indexed image")
+    response = bearer.request(
+        "GET", f"/thumbnails/{removed_rel}", auth=f"Bearer {UPLOAD_TOKEN}"
+    )
+    expect_status(response, 404, "deleted image thumbnail gone")
+    response = bearer.request("GET", f"/uploads/{removed_rel}")
+    expect_status(response, 404, "deleted image original gone")
+
+    return client, large_rel
+
+
 def check_login_after_password_change_and_logout():
     anonymous = Client()
     response = login(anonymous, "admin", "")
@@ -481,7 +704,21 @@ def check_login_rate_limit():
     expect(bool(response.header("Retry-After")), "rate limit sets Retry-After")
 
 
-def check_restart_persistence(binary, workdir, auth_file, retained_rel):
+def check_restart_persistence(
+    binary, workdir, auth_file, retained_rel, persisted_png_rel=""
+):
+    expect(
+        (workdir / "data" / "images.db").is_file(),
+        "sqlite index persisted under data/",
+    )
+    expect(
+        any((workdir / "data" / "thumbnails").rglob("*.jpg")),
+        "thumbnail cache stored under data/thumbnails",
+    )
+    expect(
+        any((workdir / "data" / "webp").rglob("*.webp")),
+        "webp cache stored under data/webp",
+    )
     server = Server(binary, workdir, auth_file)
     try:
         server.wait_ready()
@@ -498,12 +735,37 @@ def check_restart_persistence(binary, workdir, auth_file, retained_rel):
         )
         response = session.request("GET", "/api/images")
         expect_status(response, 200, "image list after restart")
-        paths = [item["path"] for item in response.json()["items"]]
+        payload = response.json()
+        paths = [item["path"] for item in payload["items"]]
         expect(retained_rel in paths, "uploaded image survives restart")
+        expect("total" in payload, "image list exposes pagination metadata")
         expect(
             session.request("GET", f"/uploads/{retained_rel}").status == 200,
             "retained image readable after restart",
         )
+        if persisted_png_rel:
+            response = session.request(
+                "GET",
+                f"/api/images?page=1&page_size=24&q={quote(persisted_png_rel, safe='')}",
+            )
+            expect_status(response, 200, "sqlite search after restart")
+            expect(
+                response.json()["total"] == 1
+                and response.json()["items"][0]["path"] == persisted_png_rel,
+                "sqlite index survives restart",
+            )
+            response = session.request("GET", f"/thumbnails/{persisted_png_rel}")
+            expect_status(response, 200, "thumbnail available after restart")
+            response = session.request(
+                "GET",
+                f"/uploads/{persisted_png_rel}",
+                headers={"Accept": "image/webp"},
+            )
+            expect_status(response, 200, "webp negotiation after restart")
+            expect(
+                response.header("Content-Type") == "image/webp",
+                "webp cache survives restart",
+            )
     finally:
         server.stop()
 
@@ -571,13 +833,16 @@ def main():
             client, csrf = check_login_and_forced_change()
             retained_rel = check_bearer_compatibility_and_images(client, csrf)
             check_login_after_password_change_and_logout()
+            _session, persisted_png_rel = check_pagination_thumbnails_and_webp()
             check_login_rate_limit()
         except Exception:
             print("server log:\n" + server.logs(), file=sys.stderr)
             raise
         finally:
             server.stop()
-        check_restart_persistence(binary, workdir, auth_file, retained_rel)
+        check_restart_persistence(
+            binary, workdir, auth_file, retained_rel, persisted_png_rel
+        )
         check_corrupt_state_fails_fast(binary)
 
     print(f"e2e tests passed ({CHECK_COUNT} assertions)")

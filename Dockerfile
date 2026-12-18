@@ -40,7 +40,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
         cargo build --release --locked --bin img-server; \
     else \
-        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+        CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+            AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
             cargo build --release --locked --target aarch64-unknown-linux-gnu --bin img-server; \
     fi
 
@@ -54,7 +56,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         cargo build --release --locked --bin img-server; \
         cp target/release/img-server /out-img-server; \
     else \
-        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+        CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+            AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
             cargo build --release --locked --target aarch64-unknown-linux-gnu --bin img-server; \
         cp target/aarch64-unknown-linux-gnu/release/img-server /out-img-server; \
     fi

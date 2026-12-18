@@ -38,11 +38,23 @@
   const emptyMessage = document.getElementById("empty-message");
   const loadingState = document.getElementById("loading-state");
   const imageGrid = document.getElementById("image-grid");
+  const pagination = document.getElementById("pagination");
+  const prevPageButton = document.getElementById("prev-page");
+  const nextPageButton = document.getElementById("next-page");
+  const pageInfo = document.getElementById("page-info");
+  const pageSizeSelect = document.getElementById("page-size");
 
   let csrfToken = "";
   let sessionUsername = "";
   let mustChangePassword = false;
   let images = [];
+  let total = 0;
+  let totalPages = 0;
+  let page = 1;
+  let pageSize = 24;
+  let query = "";
+  let searchTimer = null;
+  let reloadQueued = false;
   let uploadBusy = false;
   let loading = false;
 
@@ -104,13 +116,25 @@
   }
 
   function resetSession() {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
     csrfToken = "";
     sessionUsername = "";
     mustChangePassword = false;
     images = [];
+    total = 0;
+    totalPages = 0;
+    page = 1;
+    pageSize = 24;
+    query = "";
+    reloadQueued = false;
     loading = false;
+    searchInput.value = "";
     imageGrid.replaceChildren();
     imageCount.textContent = "";
+    pagination.hidden = true;
     emptyState.hidden = true;
     loadingState.hidden = true;
     setStatus("");
@@ -135,6 +159,10 @@
 
   function encodeImageUri(path) {
     return "/uploads/" + path.split("/").map(encodeURIComponent).join("/");
+  }
+
+  function encodeThumbnailUri(path) {
+    return "/thumbnails/" + path.split("/").map(encodeURIComponent).join("/");
   }
 
   function encodeApiPath(path) {
@@ -253,10 +281,21 @@
     thumbLink.rel = "noopener noreferrer";
 
     const image = document.createElement("img");
-    image.src = encodeImageUri(item.path);
+    image.src = item.thumbnail_uri || encodeThumbnailUri(item.path);
     image.alt = item.path;
     image.loading = "lazy";
     image.decoding = "async";
+    image.addEventListener(
+      "error",
+      () => {
+        if (image.dataset.fallback === "1") {
+          return;
+        }
+        image.dataset.fallback = "1";
+        image.src = encodeImageUri(item.path);
+      },
+      { once: true }
+    );
     thumbLink.appendChild(image);
 
     const body = document.createElement("div");
@@ -303,9 +342,12 @@
         if (!response.ok) {
           throw new Error(`删除失败（HTTP ${response.status}）`);
         }
-        images = images.filter((entry) => entry.path !== item.path);
-        renderImages();
-        setStatus(`已删除：${item.path}`);
+        const removedPath = item.path;
+        if (images.length <= 1 && page > 1) {
+          page -= 1;
+        }
+        await loadImages();
+        setStatus(`已删除：${removedPath}`);
       } catch (error) {
         showError(error instanceof Error ? error.message : "删除失败");
         deleteButton.disabled = false;
@@ -318,55 +360,33 @@
     return card;
   }
 
-  function renderImages() {
-    const query = searchInput.value.trim().toLowerCase();
-    const filtered = query
-      ? images.filter((item) => item.path.toLowerCase().includes(query))
-      : images;
+  function updatePagination() {
+    const pageCount = Math.max(1, totalPages);
+    pagination.hidden = total === 0;
+    pageInfo.textContent = `第 ${Math.min(page, pageCount)} / ${pageCount} 页 · 共 ${total} 张`;
+    prevPageButton.disabled = page <= 1;
+    nextPageButton.disabled = page >= pageCount;
+    pageSizeSelect.value = String(pageSize);
+  }
 
+  function renderImages() {
     imageGrid.replaceChildren();
-    for (const item of filtered) {
+    for (const item of images) {
       imageGrid.appendChild(createImageCard(item));
     }
 
-    imageCount.textContent = images.length === 0 ? "" : `显示 ${filtered.length} / ${images.length} 张`;
+    imageCount.textContent = total === 0 ? "" : `共 ${total} 张`;
     loadingState.hidden = true;
-    emptyState.hidden = filtered.length > 0;
-    if (filtered.length === 0) {
-      emptyMessage.textContent = images.length === 0 ? "还没有上传图片。" : "没有匹配的图片。";
+    emptyState.hidden = images.length > 0;
+    if (images.length === 0) {
+      emptyMessage.textContent = query ? "没有匹配的图片。" : "还没有上传图片。";
     }
-  }
-
-  async function loadSession() {
-    clearError();
-    try {
-      const response = await apiFetch("/api/session");
-      if (response.status === 401) {
-        resetSession();
-        showLoginPanel("");
-        return;
-      }
-      if (!response.ok) {
-        resetSession();
-        showLoginPanel(`读取会话失败（HTTP ${response.status}）`);
-        return;
-      }
-      const info = await response.json();
-      updateSession(info);
-      if (mustChangePassword) {
-        showPasswordPanel(true);
-      } else {
-        showManagerPanel();
-        await loadImages();
-      }
-    } catch (error) {
-      resetSession();
-      showLoginPanel(error instanceof Error ? error.message : "无法读取会话");
-    }
+    updatePagination();
   }
 
   async function loadImages() {
     if (loading) {
+      reloadQueued = true;
       return;
     }
     loading = true;
@@ -374,7 +394,13 @@
     loadingState.hidden = false;
     emptyState.hidden = true;
     try {
-      const response = await apiFetch("/api/images");
+      const params = new URLSearchParams();
+      params.set("page", String(page));
+      params.set("page_size", String(pageSize));
+      if (query) {
+        params.set("q", query);
+      }
+      const response = await apiFetch(`/api/images?${params.toString()}`);
       if (await handleAuthStatus(response)) {
         return;
       }
@@ -383,12 +409,26 @@
       }
       const data = await response.json();
       images = Array.isArray(data.items) ? data.items : [];
+      total = Number.isFinite(data.total) ? data.total : images.length;
+      totalPages = Number.isFinite(data.total_pages) ? data.total_pages : 0;
+      if (Number.isFinite(data.page) && data.page > 0) {
+        page = data.page;
+      }
+      if (totalPages > 0 && page > totalPages) {
+        page = totalPages;
+        reloadQueued = true;
+        return;
+      }
       renderImages();
     } catch (error) {
       loadingState.hidden = true;
       showError(error instanceof Error ? error.message : "加载图片列表失败");
     } finally {
       loading = false;
+      if (reloadQueued) {
+        reloadQueued = false;
+        loadImages();
+      }
     }
   }
 
@@ -482,6 +522,7 @@
         showError(errors.join("\n"));
       }
       if (succeeded > 0) {
+        page = 1;
         await loadImages();
       }
     } finally {
@@ -640,7 +681,37 @@
     showManagerPanel();
   });
 
-  searchInput.addEventListener("input", renderImages);
+  searchInput.addEventListener("input", () => {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+    }
+    searchTimer = setTimeout(() => {
+      query = searchInput.value.trim();
+      page = 1;
+      loadImages();
+    }, 250);
+  });
+
+  prevPageButton.addEventListener("click", () => {
+    if (page > 1) {
+      page -= 1;
+      loadImages();
+    }
+  });
+
+  nextPageButton.addEventListener("click", () => {
+    if (page < Math.max(1, totalPages)) {
+      page += 1;
+      loadImages();
+    }
+  });
+
+  pageSizeSelect.addEventListener("change", () => {
+    const parsed = Number.parseInt(pageSizeSelect.value, 10);
+    pageSize = [24, 48, 96].includes(parsed) ? parsed : 24;
+    page = 1;
+    loadImages();
+  });
 
   uploadTrigger.addEventListener("click", () => {
     uploadInput.click();

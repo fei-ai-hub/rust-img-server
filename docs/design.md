@@ -4,11 +4,12 @@
 
 `rust-img-server` 是一个单进程、单文件的 Rust/axum 0.3 图片服务：
 
-- `POST /upload`：校验 `UPLOAD_TOKEN` 后接收 base64 data URL，解码并写入 `uploads/YYYY/MM/DD/<uuid>.<ext>`，返回 `{"uri":"/uploads/..."}`。
-- `GET /uploads/*path`：公开读取并流式返回图片。
+- `POST /upload`：校验 `UPLOAD_TOKEN`/会话后接收 base64 data URL，解码并写入 `uploads/YYYY/MM/DD/<uuid>.<ext>`，同步写入 SQLite 索引，返回 `{"uri":"/uploads/..."}`。
+- `GET /uploads/*path`：公开读取图片；显式 `Accept: image/webp` 且源为 png/jpg/jpeg 时懒生成缓存 WebP，否则原样返回原图。
+- `GET /thumbnails/*path`：受鉴权保护，懒生成并缓存 JPEG 缩略图。
 - `GET /healthz`、`GET /readyz`：供 Compose healthcheck 和负载均衡探活。
 - `GET /`、`GET /assets/app.css`、`GET /assets/app.js`：内嵌的图片管理 Web 界面静态资源。
-- `GET /api/images`、`DELETE /api/images/*path`：受 Bearer `UPLOAD_TOKEN` 或会话 Cookie 保护的图片列表与删除管理接口。
+- `GET /api/images`、`DELETE /api/images/*path`：受 Bearer `UPLOAD_TOKEN` 或会话 Cookie 保护的图片分页/搜索列表与删除管理接口（列表数据来自 SQLite 索引）。
 - `GET /api/session`、`POST /api/session`、`POST /api/session/password`、`DELETE /api/session`：账号密码登录、强制改密/主动改密、查询会话与登出。
 
 全部业务代码和单元测试位于 `src/main.rs`。
@@ -21,13 +22,14 @@ HTTP 请求
   ├── /, /assets/*             → 无鉴权，返回内嵌 HTML/CSS/JS 管理界面
   ├── /healthz, /readyz        → 无鉴权，返回 JSON 状态
   ├── /api/session*            → 账号密码登录/会话/改密/登出
-  ├── /api/images              → Bearer token 或会话 Cookie → 扫描 uploads/ 返回图片列表
-  ├── /api/images/*path        → Bearer token 或会话 Cookie(+CSRF) → 普通图片文件校验 → 删除
-  ├── /upload                  → Bearer token 或会话 Cookie(+CSRF) + UploadPermit + UploadBody → 解码落盘
-  └── /uploads/*path           → 路径校验 → tokio::fs 读取 → 流式响应
+  ├── /api/images              → Bearer token 或会话 Cookie → MediaStore/SQLite 分页或全量查询
+  ├── /api/images/*path        → Bearer token 或会话 Cookie(+CSRF) → 普通图片文件校验 → 删除并清理索引/缓存
+  ├── /thumbnails/*path        → Bearer token 或会话 Cookie → MediaStore 懒生成/读取 JPEG 缩略图
+  ├── /upload                  → Bearer token 或会话 Cookie(+CSRF) + UploadPermit + UploadBody → 解码落盘 → SQLite 索引
+  └── /uploads/*path           → 路径校验 → Accept 协商（可选 WebP 缓存）→ tokio::fs 流式响应
 ```
 
-依赖刻意保持旧版本兼容：`axum 0.3`、`hyper 0.14`、`base64 0.13`、`uuid 0.8`、`tokio 1`。新增代码需遵循 axum 0.3 的 `FromRequest`/`RequestParts`/`AddExtensionLayer` API，不要照搬后续版本的 `State` 写法。
+依赖刻意保持旧版本兼容：`axum 0.3`、`hyper 0.14`、`base64 0.13`、`uuid 0.8`、`tokio 1`；新增 `rusqlite`（bundled SQLite）、`image`（png/jpeg/gif/webp 编解码）与 `webp`（libwebp 编码）。新增代码需遵循 axum 0.3 的 `FromRequest`/`RequestParts`/`AddExtensionLayer` API，不要照搬后续版本的 `State` 写法。
 
 ## 鉴权
 
@@ -48,19 +50,34 @@ HTTP 请求
 
 请求路径上禁止 `unwrap`/`expect`，避免恶意输入导致进程 panic。
 
+## 元数据存储与索引
+
+- `MediaStore` 持有 `uploads/` 根目录、SQLite 连接（`Arc<Mutex<Connection>>`）、缩略图目录、WebP 缓存目录和转换信号量（`Semaphore(2)`），通过 `AddExtensionLayer` 注入相关 handler。
+- 默认路径：`data/images.db`、`data/thumbnails/`、`data/webp/`，均在现有 `/opt/work/data` bind mount 下；可用 `RUST_IMG_SERVER_DB_FILE`、`RUST_IMG_SERVER_THUMB_DIR`、`RUST_IMG_SERVER_WEBP_DIR` 覆盖。DB 目录/缓存目录启动时创建，Unix 上 DB 文件权限 `0600`；数据库启用 WAL 与 `synchronous=NORMAL`、`busy_timeout=5s`。
+- 表 `images(path TEXT PRIMARY KEY, size INTEGER, modified INTEGER, format TEXT)` 与索引 `idx_images_order(modified DESC, path ASC)`；`path` 为相对 `uploads/` 的统一 `/` 路径。
+- 启动时扫描 `uploads/` 增量对账：忽略符号链接、非支持图片、非法路径，插入/更新变化项并删除已不存在记录。上传成功落盘后写入索引；删除成功删除文件后清理索引行与缩略图/WebP 缓存。
+- `GET /api/images` 带 `page`/`page_size`/`q` 时执行 SQL 分页（默认每页 24、最大 100）和 `LIKE ... ESCAPE '\'` 路径搜索（转义 `%`/`_`/`\`）；不带分页/搜索参数时走旧的全量查询并补充 `total`/`page`/`page_size`/`total_pages` 字段以兼容旧调用。
+- 元数据接口失败返回 `500`；启动阶段无法创建/打开/初始化 DB 或目录时 stderr 报错并以退出码 1 终止。
+
+## 缩略图与 WebP 协商
+
+- 缩略图：`GET /thumbnails/*path` 需要 `ApiAuth`，校验相对路径与普通文件（拒绝符号链接/祖先符号链接/非法组件/非图片扩展名）。首次访问在 `spawn_blocking` 中解码原图，等比缩放至最长边 480px，透明图合成白底后以 JPEG 质量 75 编码，原子写入 `data/thumbnails/<relative>.jpg`；后续访问按缓存大于等于源修改时间判断复用，源更新后重建。响应带 `private, max-age=86400`。
+- 原图 WebP：`GET /uploads/*path` 保持公开。仅当 `Accept` 头显式包含 `image/webp` 且 q>0、源扩展名为 png/jpg/jpeg 时，在 `spawn_blocking` 中解码并以 libwebp 有损质量 80 编码（RGBA 源保留透明通道），原子写入 `data/webp/<relative>.webp`；`.webp` 源和 GIF 不转换，直接流式返回原文件。无显式 WebP / `*/*` / `q=0` 返回原始字节与原 `Content-Type`。所有原图响应均带 `Vary: Accept`；转换失败/缓存不可写时回退原图读取。
+- 缩略图与 WebP 生成共用 `Semaphore(2)` 限制并行转换数，转换与缓存读写不阻塞异步运行时。
+
 ## 图片读取
 
 - 为避免路径穿越，拒绝任何包含 `..` 的路径，并按 `Path::components()` 额外拒绝 `ParentDir`/`RootDir`/`Prefix`。
 - 仅返回 `uploads/` 下的普通文件；不存在或非文件返回 `404` plain text。
-- 使用 `Body::channel` 按 `64 KiB` 分块流式读取，响应带 `Content-Length`、按扩展名映射的 `Content-Type`、`X-Content-Type-Options: nosniff` 和长缓存头 `Cache-Control: public, max-age=31536000, immutable`。
-- 当前不处理 symlink；如需更强隔离可在后续引入 canonicalize 前缀校验。
+- 使用 `Body::channel` 按 `64 KiB` 分块流式读取，响应带 `Content-Length`、按扩展名映射的 `Content-Type`、`X-Content-Type-Options: nosniff`、`Vary: Accept` 和长缓存头 `Cache-Control: public, max-age=31536000, immutable`。
+- 当前 `serve_image` 不拒绝 symlink；删除与缩略图路径逐级使用 `symlink_metadata` 拒绝符号链接。如需更强隔离可在后续为原图读取增加 canonicalize 前缀校验。
 
 ## Web 管理界面与管理 API
 
 - 静态页面位于 `web/index.html`、`web/app.css`、`web/app.js`，通过 `include_str!` 编进二进制。静态响应统一带 `nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-cache` 和严格 CSP（只允许同源脚本/样式，图片允许同源及 data/blob）。
 - 页面首次打开显示账号密码登录表单（默认账号 `admin`、初始密码为空）；登录成功后服务端下发 `HttpOnly` + `SameSite=Strict` 会话 Cookie，非安全请求由前端附带 `X-CSRF-Token`。未完成首次改密的会话只能进入强制改密界面，服务端对业务接口返回 `403 password_change_required`；前端收到 `401` 回到登录面板。前端只用 `textContent`/DOM API 渲染路径，不把服务端字符串拼进 `innerHTML`，也不使用外部 CDN、字体或内联脚本/样式。
-- `list_images_in(root)` 使用异步栈迭代扫描目录，跳过符号链接、非图片扩展名和非法相对组件；返回 `path`、`uri`、`size`、`modified`（Unix 秒），按修改时间倒序、路径升序排序；根目录不存在返回空列表。列表接口一次返回全部图片，适合个人/小规模图库。
-- `sanitize_upload_path` 用于校验相对路径：拒绝包含 `..`、NUL、空路径、绝对路径以及 `CurDir`/`ParentDir`/`RootDir`/`Prefix` 组件；路由层只剥离 axum 通配符自带的一个前导 `/` 后再校验。`list_images_in` 也只列出能通过该校验的路径。
+- 管理界面使用服务端分页（默认每页 24，可选 48/96）：`GET /api/images?page=&page_size=&q=`，搜索输入 250ms 防抖并重置到第一页，分页按钮在首页/末页禁用；上传或删除后刷新列表并修正越界页码。卡片 `<img>` 懒加载 `thumbnail_uri`（`loading="lazy"`），加载失败时回退到 `/uploads/` 原图。每个列表项返回 `path`、`uri`、`thumbnail_uri`、`size`、`modified`（Unix 秒）。
+- `sanitize_upload_path` 用于校验相对路径：拒绝包含 `..`、NUL、空路径、绝对路径以及 `CurDir`/`ParentDir`/`RootDir`/`Prefix` 组件；路由层只剥离 axum 通配符自带的一个前导 `/` 后再校验。SQLite 对账、缩略图路由和删除也复用同一校验。
 - 删除操作逐级用 `symlink_metadata` 校验 `uploads/` 下所有祖先目录必须是真实目录（拒绝符号链接/目录/非图片），最终目标必须是普通图片文件；删除后循环清理空父目录但绝不删除 `uploads/` 根目录。
 
 ## 账户密码与会话
@@ -79,9 +96,9 @@ HTTP 请求
 
 ## 容器与部署设计
 
-- `Dockerfile` 为多阶段构建：`rust:1.99.0-bookworm` 编译，`debian:bookworm-slim` 运行；运行镜像仅包含二进制、证书、时区、wget 和 `/opt/work/uploads`。
+- `Dockerfile` 为多阶段构建：`rust:1.99.0-bookworm` 编译，arm64 交叉构建安装 `gcc-aarch64-linux-gnu`/`libc6-dev-arm64-cross` 并设置 `CC_aarch64_unknown_linux_gnu`、`AR_aarch64_unknown_linux_gnu` 与 linker 以编译 bundled SQLite 和 libwebp；`debian:bookworm-slim` 运行镜像仅包含二进制、证书、时区、wget 和 `/opt/work/uploads`。
 - 容器以 uid/gid `1000:1000` 运行，默认工作目录 `/opt/work`。
-- 生产 `compose.yaml` 固定镜像 `ghcr.io/fei-ai-hub/rust-img-server:vX.Y.Z`，只从 GHCR 拉取，不含 `build:` 段；上传目录挂载到 `/opt/work/uploads`，账号状态目录挂载到 `/opt/work/data`（均为宿主机 bind mount，禁止命名卷）。
+- 生产 `compose.yaml` 固定镜像 `ghcr.io/fei-ai-hub/rust-img-server:vX.Y.Z`，只从 GHCR 拉取，不含 `build:` 段；上传目录挂载到 `/opt/work/uploads`，账号状态目录挂载到 `/opt/work/data`（保存 `auth.json`、`images.db`、`thumbnails/`、`webp/`，均为宿主机 bind mount，禁止命名卷）。
 - 容器加固：只读根文件系统、`/tmp` tmpfs、`cap_drop: ALL`、`no-new-privileges`、PID/内存/CPU 限制、JSON 日志轮转。
 - `compose.dev.yaml` 仅用于本地源码构建，不用于生产。
 
@@ -89,5 +106,5 @@ HTTP 请求
 
 - 单实例本地文件存储，无分布式共享存储；上传目录备份直接针对宿主机 bind mount 目录操作。
 - 未实现 per-IP 速率限制、磁盘配额、token 轮换；生产通过 TLS 反向代理补充限流和配额。
-- 管理界面未实现分页、批量删除或图片编辑；列表一次返回全部图片，极大目录后续可加分页。
+- 管理界面未实现批量删除或图片编辑。SQLite 只存元数据，原图仍以文件系统为准；缩略图和 WebP 缓存随对应原图删除，但未实现容量上限/LRU 清理；重建索引可在停机后删除 `images.db` 由启动对账重新生成。
 - 并发上传许可在完整处理（含解码与落盘）期间持有，防止大请求同时进入内存；峰值内存受 body 上限 × 并发数约束。

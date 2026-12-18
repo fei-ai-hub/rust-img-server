@@ -18,6 +18,9 @@ base64 = "0.13"
 chrono = "0.4"
 argon2 = "0.5"
 getrandom = "0.2"
+rusqlite = { version = "0.44", features = ["bundled"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+webp = "0.3"
 
 [[bin]]
 name = "img-server"
