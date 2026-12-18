@@ -9,7 +9,7 @@ description: Release rust-img-server — tag-driven GHCR releases via org reusab
 
 - 组织规约：默认分支 push/PR 只跑 CI；稳定版采用 tag 驱动发布；**未收到用户/维护者明确发布指令前，不得创建/推送 tag、不得创建 GitHub Release、不得自动执行版本号升级提交**。
 - 工作流：
-  - `.github/workflows/ci.yml`：push `main` / PR 运行 `test`（fmt、clippy、单元测试、release 构建、冒烟）与 `docker-build`（构建并冒烟镜像）；
+  - `.github/workflows/ci.yml`：push `main` / PR 运行 `test`（fmt、clippy、单元测试、release 构建、冒烟）与 `docker-build`（校验 compose、构建并冒烟镜像的上传/读取与健康检查，并验证多架构构建）；
   - `.github/workflows/release.yml`：push 稳定版 annotated tag `vX.Y.Z`（或 `workflow_dispatch --ref vX.Y.Z` 重跑）→ `verify` 校验 tag/版本声明/默认分支 CI → `release` 幂等创建 GitHub Release → `publish` 调用组织 reusable workflow 发布 `vX.Y.Z` + `latest`；
   - `.github/workflows/ghcr-cleanup.yml`：每周清理 30 天前 untagged GHCR 版本（`account: fei-ai-hub`，手动触发默认 dry-run）。
 - 镜像库：`ghcr.io/fei-ai-hub/rust-img-server`（GHCR Public，多架构 `linux/amd64` + `linux/arm64`），生产只使用固定版本 tag 或 digest。

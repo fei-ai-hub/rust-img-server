@@ -77,6 +77,6 @@ curl -fsS http://127.0.0.1:3000/readyz                            # 期望 {"sta
 5. 改了路由/鉴权就跑上面的 curl 冒烟；
 6. 需要出镜像时转 `img-server-release` skill。
 
-CI（`.github/workflows/ci.yml`）在 push 到 `main` / PR 时运行 `test`（fmt、clippy、单元测试、release 构建、二进制冒烟）和 `docker-build`（构建镜像并冒烟 `/healthz`、`/readyz`）。
+CI（`.github/workflows/ci.yml`）在 push 到 `main` / PR 时运行 `test`（fmt、clippy、单元测试、release 构建、二进制冒烟）和 `docker-build`（校验 compose、构建 amd64 镜像并冒烟 `/healthz`、`/readyz`、容器内上传/读取与挂载目录属主，并验证 amd64+arm64 多架构构建）。
 
 push 到 `main` / PR 只运行 `ci.yml`，不发布镜像；稳定版由 tag 驱动的 `release.yml` 创建 GitHub Release 并发布 GHCR 的 `vX.Y.Z` + `latest`。发布步骤见仓库根目录 `RELEASING.md`，或转 `img-server-release` skill。

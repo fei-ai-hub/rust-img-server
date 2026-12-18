@@ -27,7 +27,7 @@
 3. `cargo test --bin img-server`
 4. `cargo build --release --locked`
 5. 二进制冒烟测试
-6. `docker-build`：构建镜像并对容器的 `/healthz`、`/readyz` 做冒烟检查
+6. `docker-build`：校验 compose 配置，构建 amd64 镜像并在容器内冒烟 `/healthz`、`/readyz`、上传/读取与挂载目录属主，再验证 `linux/amd64` + `linux/arm64` 多架构构建（不推送）
 
 不需要为日常改动修改版本号。日常提交只运行 CI，不发布镜像；生产部署使用稳定版 tag 对应的固定版本镜像。
 
