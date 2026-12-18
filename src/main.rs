@@ -192,22 +192,23 @@ fn not_found() -> Response<Body> {
     response
 }
 
+fn strip_wildcard_prefix(path: &str) -> &str {
+    path.strip_prefix('/').unwrap_or(path)
+}
+
 fn sanitize_upload_path(path: &str) -> Option<std::path::PathBuf> {
-    // 保持原有语义：任何包含 ".." 的路径都拒绝。
-    if path.contains("..") {
+    // 保持原有语义：任何包含 ".."、NUL 或绝对路径的输入都拒绝。
+    if path.contains("..") || path.contains('\0') || path.is_empty() || path.starts_with('/') {
         return None;
     }
 
     // 按路径组件再检查一次，避免 Windows 根路径/盘符覆盖 uploads 前缀。
-    let relative = path.trim_start_matches('/');
-    if relative.is_empty() {
-        return None;
-    }
-    let relative_path = std::path::Path::new(relative);
+    let relative_path = std::path::Path::new(path);
     if relative_path.components().any(|component| {
         matches!(
             component,
-            std::path::Component::ParentDir
+            std::path::Component::CurDir
+                | std::path::Component::ParentDir
                 | std::path::Component::RootDir
                 | std::path::Component::Prefix(_)
         )
@@ -218,7 +219,7 @@ fn sanitize_upload_path(path: &str) -> Option<std::path::PathBuf> {
 }
 
 async fn serve_image(Path(path): Path<String>) -> Response<Body> {
-    let relative_path = match sanitize_upload_path(&path) {
+    let relative_path = match sanitize_upload_path(strip_wildcard_prefix(&path)) {
         Some(path) => path,
         None => return not_found(),
     };
@@ -570,6 +571,9 @@ async fn list_images_in(root: &std::path::Path) -> Result<Vec<ImageItem>, Status
                 continue;
             }
             let relative_path = parts.join("/");
+            if sanitize_upload_path(&relative_path).is_none() {
+                continue;
+            }
             let modified = metadata
                 .modified()
                 .ok()
@@ -604,16 +608,31 @@ async fn delete_image_in(root: &std::path::Path, path: &str) -> Result<(), Statu
     if !is_supported_image_path(&relative) {
         return Err(StatusCode::NOT_FOUND);
     }
-    let full_path = root.join(&relative);
-    let metadata = match fs::symlink_metadata(&full_path).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let components: Vec<_> = relative.components().collect();
+    if components.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let mut full_path = root.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        full_path.push(part);
+        let metadata = match fs::symlink_metadata(&full_path).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        let file_type = metadata.file_type();
+        if index + 1 < components.len() {
+            if !file_type.is_dir() || file_type.is_symlink() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+        } else if !file_type.is_file() || file_type.is_symlink() {
             return Err(StatusCode::NOT_FOUND);
         }
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-    };
-    if !metadata.file_type().is_file() {
-        return Err(StatusCode::NOT_FOUND);
     }
     match fs::remove_file(&full_path).await {
         Ok(()) => {}
@@ -639,7 +658,11 @@ async fn delete_image(
     _auth: UploadAuth,
     Path(path): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
-    delete_image_in(std::path::Path::new("uploads"), &path).await?;
+    delete_image_in(
+        std::path::Path::new("uploads"),
+        strip_wildcard_prefix(&path),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -922,6 +945,14 @@ mod tests {
             .unwrap();
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("script-src 'self'"));
+        assert_eq!(
+            response.headers().get("referrer-policy").unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         let html = std::str::from_utf8(&body).unwrap();
         assert!(html.contains("/assets/app.js"));
@@ -929,6 +960,7 @@ mod tests {
         assert!(html.contains("id=\"image-grid\""));
         assert!(html.contains("id=\"token-form\""));
         assert!(html.contains("id=\"upload-input\""));
+        assert!(html.contains("method=\"post\""));
     }
 
     #[tokio::test]
@@ -992,6 +1024,14 @@ mod tests {
                 .unwrap(),
             "nosniff"
         );
+        assert_eq!(
+            response.headers().get("referrer-policy").unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
 
         let js = Request::builder()
             .method("GET")
@@ -1004,35 +1044,42 @@ mod tests {
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "application/javascript; charset=utf-8"
         );
+        assert_eq!(
+            response.headers().get("referrer-policy").unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
     }
 
     #[tokio::test]
     async fn list_images_requires_auth() {
-        let request = Request::builder()
-            .method("GET")
-            .uri("/api/images")
-            .body(Body::empty())
-            .unwrap();
-        let response = app_with_token("secret").oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let canary = format!("canary-{}.png", Uuid::new_v4());
+        let canary_path = std::path::Path::new("uploads").join(&canary);
+        fs::write(&canary_path, b"x").await.unwrap();
 
-        let request = Request::builder()
-            .method("GET")
-            .uri("/api/images")
-            .header(header::AUTHORIZATION, "Bearer wrong")
-            .body(Body::empty())
-            .unwrap();
-        let response = app_with_token("secret").oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        for auth in [None, Some("Bearer wrong"), Some("Basic secret")] {
+            let mut builder = Request::builder().method("GET").uri("/api/images");
+            if let Some(value) = auth {
+                builder = builder.header(header::AUTHORIZATION, value);
+            }
+            let response = app_with_token("secret")
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+                "Bearer"
+            );
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains(&canary));
+        }
 
-        let request = Request::builder()
-            .method("GET")
-            .uri("/api/images")
-            .header(header::AUTHORIZATION, "Basic secret")
-            .body(Body::empty())
-            .unwrap();
-        let response = app_with_token("secret").oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(canary_path.exists());
+        let _ = fs::remove_file(&canary_path).await;
     }
 
     #[tokio::test]
@@ -1090,22 +1137,30 @@ mod tests {
 
     #[tokio::test]
     async fn delete_image_requires_auth() {
-        let request = Request::builder()
-            .method("DELETE")
-            .uri("/api/images/a.png")
-            .body(Body::empty())
-            .unwrap();
-        let response = app_with_token("secret").oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let canary = format!("canary-{}.png", Uuid::new_v4());
+        let canary_path = std::path::Path::new("uploads").join(&canary);
+        fs::write(&canary_path, b"x").await.unwrap();
 
-        let request = Request::builder()
-            .method("DELETE")
-            .uri("/api/images/a.png")
-            .header(header::AUTHORIZATION, "Bearer wrong")
-            .body(Body::empty())
-            .unwrap();
-        let response = app_with_token("secret").oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        for auth in [None, Some("Bearer wrong"), Some("Basic secret")] {
+            let mut builder = Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/images/{}", canary));
+            if let Some(value) = auth {
+                builder = builder.header(header::AUTHORIZATION, value);
+            }
+            let response = app_with_token("secret")
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+                "Bearer"
+            );
+        }
+
+        assert!(canary_path.exists());
+        let _ = fs::remove_file(&canary_path).await;
     }
 
     #[cfg(unix)]
@@ -1124,6 +1179,51 @@ mod tests {
         assert!(outside.exists());
         assert!(dir.join("link.png").exists());
         let _ = fs::remove_file(&outside).await;
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_image_in_rejects_symlinked_parent_directory() {
+        let dir = std::env::temp_dir().join(format!("img-server-del-parent-{}", Uuid::new_v4()));
+        let outside = dir.with_extension("outside-dir");
+        fs::create_dir_all(outside.join("nested")).await.unwrap();
+        fs::write(outside.join("a.png"), b"keep").await.unwrap();
+        fs::write(outside.join("nested/b.png"), b"keep")
+            .await
+            .unwrap();
+        fs::create_dir_all(&dir).await.unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("evil")).unwrap();
+
+        assert_eq!(
+            delete_image_in(&dir, "evil/a.png").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            delete_image_in(&dir, "evil/nested/b.png")
+                .await
+                .unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(outside.join("a.png").exists());
+        assert!(outside.join("nested/b.png").exists());
+        assert!(dir.join("evil").exists());
+        let _ = fs::remove_dir_all(&dir).await;
+        let _ = fs::remove_dir_all(&outside).await;
+    }
+
+    #[tokio::test]
+    async fn delete_image_in_rejects_absolute_path_even_if_target_exists() {
+        let dir = std::env::temp_dir().join(format!("img-server-del-abs-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("etc")).await.unwrap();
+        let target = dir.join("etc/passwd.png");
+        fs::write(&target, b"keep").await.unwrap();
+
+        assert_eq!(
+            delete_image_in(&dir, "/etc/passwd.png").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(target.exists());
         let _ = fs::remove_dir_all(&dir).await;
     }
 
@@ -1167,6 +1267,22 @@ mod tests {
             delete_image_in(&dir, "").await.unwrap_err(),
             StatusCode::NOT_FOUND
         );
+        assert_eq!(
+            delete_image_in(&dir, "a\0.png").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        fs::write(dir.join("note.txt"), b"keep").await.unwrap();
+        assert_eq!(
+            delete_image_in(&dir, "note.txt").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(dir.join("note.txt").exists());
+        fs::create_dir_all(dir.join("fake.png")).await.unwrap();
+        assert_eq!(
+            delete_image_in(&dir, "fake.png").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(dir.join("fake.png").is_dir());
         assert!(outside.exists());
         let _ = fs::remove_dir_all(&dir).await;
         let _ = fs::remove_file(&outside).await;

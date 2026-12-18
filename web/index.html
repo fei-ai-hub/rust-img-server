@@ -23,7 +23,7 @@
     <section id="token-panel" class="panel auth-panel">
       <h2>连接管理接口</h2>
       <p class="muted">输入服务启动时配置的 <code>UPLOAD_TOKEN</code>，令牌仅保存在当前浏览器标签页会话中。</p>
-      <form id="token-form" autocomplete="off">
+      <form id="token-form" method="post" autocomplete="off">
         <label for="token-input">管理令牌</label>
         <div class="token-row">
           <input id="token-input" name="token" type="password" placeholder="UPLOAD_TOKEN" autocomplete="off" required>

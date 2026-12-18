@@ -57,7 +57,8 @@ HTTP 请求
 - 静态页面位于 `web/index.html`、`web/app.css`、`web/app.js`，通过 `include_str!` 编进二进制。静态响应统一带 `nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-cache` 和严格 CSP（只允许同源脚本/样式，图片允许同源及 data/blob）。
 - 页面首次打开输入 `UPLOAD_TOKEN`；令牌保存在 `sessionStorage`，所有管理/上传请求通过 `Authorization: Bearer` 头发送，收到 `401` 时清除令牌并回到登录界面。前端只用 `textContent`/DOM API 渲染路径，不把服务端字符串拼进 `innerHTML`，也不使用外部 CDN、字体或内联脚本/样式。
 - `list_images_in(root)` 使用异步栈迭代扫描目录，跳过符号链接、非图片扩展名和非法相对组件；返回 `path`、`uri`、`size`、`modified`（Unix 秒），按修改时间倒序、路径升序排序；根目录不存在返回空列表。列表接口一次返回全部图片，适合个人/小规模图库。
-- `sanitize_upload_path` 由 `serve_image` 与 `delete_image_in` 共用：拒绝包含 `..` 的路径、空路径及 `ParentDir`/`RootDir`/`Prefix` 组件。删除只接受普通图片文件（用 `symlink_metadata` 拒绝符号链接和目录），删除后循环清理空父目录但绝不删除 `uploads/` 根目录。
+- `sanitize_upload_path` 用于校验相对路径：拒绝包含 `..`、NUL、空路径、绝对路径以及 `CurDir`/`ParentDir`/`RootDir`/`Prefix` 组件；路由层只剥离 axum 通配符自带的一个前导 `/` 后再校验。`list_images_in` 也只列出能通过该校验的路径。
+- 删除操作逐级用 `symlink_metadata` 校验 `uploads/` 下所有祖先目录必须是真实目录（拒绝符号链接/目录/非图片），最终目标必须是普通图片文件；删除后循环清理空父目录但绝不删除 `uploads/` 根目录。
 
 ## 健康检查与可观测性
 

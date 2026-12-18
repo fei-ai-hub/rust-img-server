@@ -54,6 +54,12 @@ done
 curl -fsS http://127.0.0.1:3000/readyz | grep -q '"status":"ready"' || fail "readyz not ready"
 curl -fsS http://127.0.0.1:3000/healthz | grep -q '"status":"ok"' || fail "healthz not ok"
 
+# 管理界面与受保护的管理 API
+curl -fsS http://127.0.0.1:3000/ | grep -q 'id="image-grid"' || fail "web UI not served"
+curl -fsS http://127.0.0.1:3000/assets/app.js | grep -q 'img-server-token' || fail "app.js not served"
+code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/images)
+[ "$code" = "401" ] || fail "expected 401 for unauthenticated image list, got $code"
+
 # 未带 token 的上传必须 401
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/upload \
   -H 'content-type: application/json' -d '{"base64_img":"data:image/png;base64,iVBORw0KGgo="}')
@@ -78,5 +84,13 @@ uploaded=$(find "$uploads_dir" -type f -name '*.png' -print -quit)
 [ -n "$uploaded" ] || fail "uploaded file not found in bind mount"
 owner=$(stat -c '%u' "$uploaded")
 [ "$owner" = "1000" ] || fail "unexpected uploaded file owner: $owner"
+
+rel=${uri#/uploads/}
+curl -fsS -H 'Authorization: Bearer secret' http://127.0.0.1:3000/api/images \
+  | grep -Fq "\"path\":\"${rel}\"" || fail "uploaded image missing from management list"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+  -H 'Authorization: Bearer secret' "http://127.0.0.1:3000/api/images/${rel}")
+[ "$code" = "204" ] || fail "expected 204 deleting uploaded image, got $code"
+[ ! -e "$uploaded" ] || fail "uploaded file still exists after management delete"
 
 echo "container smoke test passed: $image${platform:+ ($platform)}"

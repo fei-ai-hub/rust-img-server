@@ -5,7 +5,7 @@
 ## 鉴权
 
 - `POST /upload`、`GET /api/images`、`DELETE /api/images/*path` 需要请求头 `Authorization: Bearer <UPLOAD_TOKEN>`。
-- token 缺失、格式错误或不匹配返回 `401 Unauthorized`；`POST /upload` 的 `401` 响应带 `WWW-Authenticate: Bearer`。
+- token 缺失、格式错误或不匹配返回 `401 Unauthorized`，响应带 `WWW-Authenticate: Bearer`。
 - `GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
 
 ## 健康检查

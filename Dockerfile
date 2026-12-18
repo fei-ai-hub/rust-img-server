@@ -45,6 +45,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     fi
 
 COPY src ./src
+COPY web ./web
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     set -eux; \
