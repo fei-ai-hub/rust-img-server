@@ -142,6 +142,7 @@ code {
   min-width: 0;
 }
 
+input[type="text"],
 input[type="password"],
 input[type="search"] {
   width: 100%;
@@ -392,4 +393,32 @@ input:focus {
     align-items: flex-start;
     flex-direction: column;
   }
+}
+
+.auth-panel form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.auth-panel .field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.auth-panel label {
+  font-weight: 600;
+}
+
+.auth-panel .button {
+  width: 100%;
+}
+
+.auth-panel #password-cancel-button {
+  margin-top: 0.75rem;
+}
+
+.auth-panel .error {
+  margin-top: 0.75rem;
 }

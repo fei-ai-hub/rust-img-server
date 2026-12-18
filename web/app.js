@@ -1,18 +1,31 @@
 (() => {
   "use strict";
 
-  const TOKEN_KEY = "img-server-token";
   const MAX_IMAGE_BYTES = 7 * 1024 * 1024;
+  const MIN_PASSWORD_CHARS = 8;
+  const MAX_PASSWORD_CHARS = 128;
   const ALLOWED_TYPES = new Set(["image/png", "image/webp", "image/jpeg", "image/gif"]);
 
-  const tokenPanel = document.getElementById("token-panel");
-  const managerPanel = document.getElementById("manager-panel");
+  const loginPanel = document.getElementById("login-panel");
+  const loginForm = document.getElementById("login-form");
+  const usernameInput = document.getElementById("username-input");
+  const passwordInput = document.getElementById("password-input");
+  const loginError = document.getElementById("login-error");
+  const passwordPanel = document.getElementById("password-panel");
+  const passwordPanelTitle = document.getElementById("password-panel-title");
+  const passwordPanelHint = document.getElementById("password-panel-hint");
+  const passwordForm = document.getElementById("password-form");
+  const currentPasswordGroup = document.getElementById("current-password-group");
+  const currentPasswordInput = document.getElementById("current-password-input");
+  const newPasswordInput = document.getElementById("new-password-input");
+  const confirmPasswordInput = document.getElementById("confirm-password-input");
+  const passwordError = document.getElementById("password-error");
+  const passwordCancelButton = document.getElementById("password-cancel-button");
   const sessionInfo = document.getElementById("session-info");
-  const tokenForm = document.getElementById("token-form");
-  const tokenInput = document.getElementById("token-input");
-  const tokenError = document.getElementById("token-error");
   const refreshButton = document.getElementById("refresh-button");
+  const changePasswordButton = document.getElementById("change-password-button");
   const logoutButton = document.getElementById("logout-button");
+  const managerPanel = document.getElementById("manager-panel");
   const searchInput = document.getElementById("search-input");
   const uploadTrigger = document.getElementById("upload-trigger");
   const uploadInput = document.getElementById("upload-input");
@@ -26,36 +39,83 @@
   const loadingState = document.getElementById("loading-state");
   const imageGrid = document.getElementById("image-grid");
 
-  let token = sessionStorage.getItem(TOKEN_KEY) || "";
+  let csrfToken = "";
+  let sessionUsername = "";
+  let mustChangePassword = false;
   let images = [];
   let uploadBusy = false;
   let loading = false;
 
-  function showTokenPanel(message) {
-    tokenPanel.hidden = false;
+  function showLoginError(message) {
+    loginError.textContent = message || "";
+    loginError.hidden = !message;
+  }
+
+  function showPasswordError(message) {
+    passwordError.textContent = message || "";
+    passwordError.hidden = !message;
+  }
+
+  function showLoginPanel(message) {
+    loginPanel.hidden = false;
+    passwordPanel.hidden = true;
     managerPanel.hidden = true;
     sessionInfo.hidden = true;
-    tokenError.textContent = message || "";
-    tokenError.hidden = !message;
+    showLoginError(message || "");
+    showPasswordError("");
+    if (!usernameInput.value) {
+      usernameInput.value = "admin";
+    }
+  }
+
+  function showPasswordPanel(forced) {
+    loginPanel.hidden = true;
+    passwordPanel.hidden = false;
+    managerPanel.hidden = true;
+    sessionInfo.hidden = false;
+    refreshButton.hidden = forced;
+    changePasswordButton.hidden = forced;
+    passwordCancelButton.hidden = forced;
+    currentPasswordGroup.hidden = forced;
+    passwordPanelTitle.textContent = forced ? "设置新密码" : "修改密码";
+    passwordPanelHint.textContent = forced
+      ? "首次登录必须设置新密码（8–128 个字符）。"
+      : "请输入当前密码和新密码（8–128 个字符）。";
+    currentPasswordInput.value = "";
+    newPasswordInput.value = "";
+    confirmPasswordInput.value = "";
+    showPasswordError("");
+    newPasswordInput.focus();
   }
 
   function showManagerPanel() {
-    tokenPanel.hidden = true;
+    loginPanel.hidden = true;
+    passwordPanel.hidden = true;
     managerPanel.hidden = false;
     sessionInfo.hidden = false;
-    tokenError.hidden = true;
+    refreshButton.hidden = false;
+    changePasswordButton.hidden = false;
   }
 
-  function clearToken(message) {
-    token = "";
-    sessionStorage.removeItem(TOKEN_KEY);
+  function updateSession(info) {
+    csrfToken = typeof info.csrf_token === "string" ? info.csrf_token : "";
+    sessionUsername = typeof info.username === "string" ? info.username : "";
+    mustChangePassword = Boolean(info.must_change_password);
+  }
+
+  function resetSession() {
+    csrfToken = "";
+    sessionUsername = "";
+    mustChangePassword = false;
     images = [];
+    loading = false;
     imageGrid.replaceChildren();
     imageCount.textContent = "";
     emptyState.hidden = true;
     loadingState.hidden = true;
+    setStatus("");
     clearError();
-    showTokenPanel(message || "");
+    showPasswordError("");
   }
 
   function setStatus(message) {
@@ -105,20 +165,54 @@
     return new Date(seconds * 1000).toLocaleString("zh-CN", { hour12: false });
   }
 
+  function isSafeMethod(method) {
+    return method === "GET" || method === "HEAD" || method === "OPTIONS";
+  }
+
   async function apiFetch(url, options = {}) {
+    const method = (options.method || "GET").toUpperCase();
     const headers = new Headers(options.headers || {});
-    headers.set("Authorization", `Bearer ${token}`);
-    let response;
+    if (!isSafeMethod(method) && csrfToken) {
+      headers.set("X-CSRF-Token", csrfToken);
+    }
     try {
-      response = await fetch(url, { ...options, headers });
+      return await fetch(url, {
+        ...options,
+        method,
+        headers,
+        credentials: "same-origin",
+      });
     } catch (_error) {
       throw new Error("无法连接到服务，请检查网络后重试");
     }
-    if (response.status === 401) {
-      clearToken("令牌无效或已失效，请重新输入。");
-      throw new Error("unauthorized");
+  }
+
+  async function parseErrorCode(response) {
+    try {
+      const data = await response.clone().json();
+      return typeof data.error === "string" ? data.error : "";
+    } catch (_error) {
+      return "";
     }
-    return response;
+  }
+
+  async function handleAuthStatus(response) {
+    if (response.status === 401) {
+      resetSession();
+      showLoginPanel("登录已失效，请重新登录。");
+      return true;
+    }
+    if (response.status === 403) {
+      const code = await parseErrorCode(response);
+      if (code === "password_change_required") {
+        mustChangePassword = true;
+        showPasswordPanel(true);
+      } else {
+        showError("操作被拒绝（HTTP 403），请刷新页面或重新登录后重试。");
+      }
+      return true;
+    }
+    return false;
   }
 
   function createButton(label, className, onClick) {
@@ -202,6 +296,10 @@
       clearError();
       try {
         const response = await apiFetch(encodeApiPath(item.path), { method: "DELETE" });
+        if (await handleAuthStatus(response)) {
+          deleteButton.disabled = false;
+          return;
+        }
         if (!response.ok) {
           throw new Error(`删除失败（HTTP ${response.status}）`);
         }
@@ -209,9 +307,6 @@
         renderImages();
         setStatus(`已删除：${item.path}`);
       } catch (error) {
-        if (error instanceof Error && error.message === "unauthorized") {
-          return;
-        }
         showError(error instanceof Error ? error.message : "删除失败");
         deleteButton.disabled = false;
       }
@@ -242,6 +337,34 @@
     }
   }
 
+  async function loadSession() {
+    clearError();
+    try {
+      const response = await apiFetch("/api/session");
+      if (response.status === 401) {
+        resetSession();
+        showLoginPanel("");
+        return;
+      }
+      if (!response.ok) {
+        resetSession();
+        showLoginPanel(`读取会话失败（HTTP ${response.status}）`);
+        return;
+      }
+      const info = await response.json();
+      updateSession(info);
+      if (mustChangePassword) {
+        showPasswordPanel(true);
+      } else {
+        showManagerPanel();
+        await loadImages();
+      }
+    } catch (error) {
+      resetSession();
+      showLoginPanel(error instanceof Error ? error.message : "无法读取会话");
+    }
+  }
+
   async function loadImages() {
     if (loading) {
       return;
@@ -252,6 +375,9 @@
     emptyState.hidden = true;
     try {
       const response = await apiFetch("/api/images");
+      if (await handleAuthStatus(response)) {
+        return;
+      }
       if (!response.ok) {
         throw new Error(`加载图片列表失败（HTTP ${response.status}）`);
       }
@@ -259,9 +385,6 @@
       images = Array.isArray(data.items) ? data.items : [];
       renderImages();
     } catch (error) {
-      if (error instanceof Error && error.message === "unauthorized") {
-        return;
-      }
       loadingState.hidden = true;
       showError(error instanceof Error ? error.message : "加载图片列表失败");
     } finally {
@@ -340,14 +463,16 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ base64_img: dataUrl }),
           });
+          if (response.status === 401 || response.status === 403) {
+            if (await handleAuthStatus(response)) {
+              return;
+            }
+          }
           if (!response.ok) {
             throw new Error(mapUploadError(response.status));
           }
           succeeded += 1;
         } catch (error) {
-          if (error instanceof Error && error.message === "unauthorized") {
-            return;
-          }
           failed += 1;
           errors.push(`${file.name}：${error instanceof Error ? error.message : "上传失败"}`);
         }
@@ -365,32 +490,133 @@
     }
   }
 
-  tokenForm.addEventListener("submit", async (event) => {
+  async function logout() {
+    try {
+      await apiFetch("/api/session", { method: "DELETE" });
+    } catch (_error) {
+      // 即使网络失败也清理本地界面状态
+    }
+    resetSession();
+    showLoginPanel("");
+    passwordInput.value = "";
+  }
+
+  loginForm.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const value = tokenInput.value.trim();
-    if (!value) {
-      tokenError.textContent = "请输入管理令牌。";
-      tokenError.hidden = false;
+    showLoginError("");
+    const username = usernameInput.value.trim();
+    const password = passwordInput.value;
+    if (!username) {
+      showLoginError("请输入账号。");
       return;
     }
-    token = value;
-    sessionStorage.setItem(TOKEN_KEY, token);
-    tokenInput.value = "";
-    tokenError.hidden = true;
-    showManagerPanel();
-    setStatus("");
-    await loadImages();
+    try {
+      const response = await apiFetch("/api/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+      if (response.status === 401) {
+        showLoginError("账号或密码错误。");
+        return;
+      }
+      if (response.status === 429) {
+        showLoginError("登录失败次数过多，请稍后再试。");
+        return;
+      }
+      if (!response.ok) {
+        showLoginError(`登录失败（HTTP ${response.status}）`);
+        return;
+      }
+      const info = await response.json();
+      updateSession(info);
+      passwordInput.value = "";
+      if (mustChangePassword) {
+        showPasswordPanel(true);
+      } else {
+        showManagerPanel();
+        setStatus("");
+        await loadImages();
+      }
+    } catch (error) {
+      showLoginError(error instanceof Error ? error.message : "登录失败");
+    }
   });
 
-  logoutButton.addEventListener("click", () => {
-    clearToken("");
-    setStatus("");
-    showTokenPanel("");
+  passwordForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    showPasswordError("");
+    const forced = mustChangePassword;
+    const currentPassword = forced ? "" : currentPasswordInput.value;
+    const newPassword = newPasswordInput.value;
+    const confirmPassword = confirmPasswordInput.value;
+    const length = Array.from(newPassword).length;
+    if (length < MIN_PASSWORD_CHARS || length > MAX_PASSWORD_CHARS) {
+      showPasswordError("新密码长度必须在 8–128 个字符之间。");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      showPasswordError("两次输入的新密码不一致。");
+      return;
+    }
+    try {
+      const response = await apiFetch("/api/session/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword,
+        }),
+      });
+      if (response.status === 401) {
+        resetSession();
+        showLoginPanel("登录已失效，请重新登录。");
+        return;
+      }
+      if (response.status === 400) {
+        const code = await parseErrorCode(response);
+        showPasswordError(
+          code === "current_password_incorrect"
+            ? "当前密码不正确。"
+            : "新密码不符合要求（8–128 个字符，且不能与当前密码相同）。"
+        );
+        return;
+      }
+      if (response.status === 403) {
+        showPasswordError("请求校验失败，请刷新页面后重试。");
+        return;
+      }
+      if (!response.ok) {
+        showPasswordError(`修改密码失败（HTTP ${response.status}）`);
+        return;
+      }
+      const info = await response.json();
+      updateSession(info);
+      currentPasswordInput.value = "";
+      newPasswordInput.value = "";
+      confirmPasswordInput.value = "";
+      showManagerPanel();
+      setStatus("密码已更新");
+      await loadImages();
+    } catch (error) {
+      showPasswordError(error instanceof Error ? error.message : "修改密码失败");
+    }
   });
+
+  logoutButton.addEventListener("click", logout);
 
   refreshButton.addEventListener("click", () => {
     setStatus("");
     loadImages();
+  });
+
+  changePasswordButton.addEventListener("click", () => {
+    showPasswordPanel(false);
+  });
+
+  passwordCancelButton.addEventListener("click", () => {
+    showPasswordError("");
+    showManagerPanel();
   });
 
   searchInput.addEventListener("input", renderImages);
@@ -437,10 +663,6 @@
     uploadFiles(files);
   });
 
-  if (token) {
-    showManagerPanel();
-    loadImages();
-  } else {
-    showTokenPanel("");
-  }
+  resetSession();
+  loadSession();
 })();

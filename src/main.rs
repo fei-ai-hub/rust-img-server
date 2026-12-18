@@ -475,6 +475,58 @@ where
     }
 }
 
+enum ApiAuth {
+    Token,
+    Session,
+}
+
+#[async_trait]
+impl<B> FromRequest<B> for ApiAuth
+where
+    B: Send,
+{
+    type Rejection = Response<Body>;
+
+    async fn from_request(req: &mut RequestParts<B>) -> Result<Self, Self::Rejection> {
+        let has_authorization = req
+            .headers()
+            .and_then(|headers| headers.get(header::AUTHORIZATION))
+            .is_some();
+        if has_authorization {
+            UploadAuth::from_request(req)
+                .await
+                .map_err(|_| unauthorized_response())?;
+            return Ok(ApiAuth::Token);
+        }
+
+        let auth = req
+            .extensions()
+            .and_then(|extensions| extensions.get::<AuthState>())
+            .cloned()
+            .ok_or_else(unauthorized_response)?;
+        let method = req.method().clone();
+        let headers = req.headers().cloned().ok_or_else(unauthorized_response)?;
+        let id = session_id_from_cookie(&headers).ok_or_else(unauthorized_response)?;
+        let session = auth.session(&id).await.ok_or_else(unauthorized_response)?;
+        if session.must_change_password {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                Some("password_change_required"),
+            ));
+        }
+        if !is_safe_method(&method) && !csrf_matches(&headers, &session.csrf_token) {
+            return Err(forbidden_response());
+        }
+        let _ = (
+            id,
+            session.username,
+            session.must_change_password,
+            session.csrf_token,
+        );
+        Ok(ApiAuth::Session)
+    }
+}
+
 struct SessionJson<T>(T);
 
 #[async_trait]
@@ -1056,7 +1108,7 @@ fn decode_image(payload: &str, max: usize) -> Result<Vec<u8>, StatusCode> {
 }
 
 async fn upload(
-    _auth: UploadAuth,
+    _auth: ApiAuth,
     _permit: UploadPermit,
     UploadBody(body): UploadBody,
 ) -> Result<Json<UploadResp>, StatusCode> {
@@ -1221,7 +1273,7 @@ async fn list_images_in(root: &std::path::Path) -> Result<Vec<ImageItem>, Status
     Ok(items)
 }
 
-async fn list_images(_auth: UploadAuth) -> Result<Json<ImageListResp>, StatusCode> {
+async fn list_images(_auth: ApiAuth) -> Result<Json<ImageListResp>, StatusCode> {
     let items = list_images_in(std::path::Path::new("uploads")).await?;
     Ok(Json(ImageListResp { items }))
 }
@@ -1277,10 +1329,7 @@ async fn delete_image_in(root: &std::path::Path, path: &str) -> Result<(), Statu
     Ok(())
 }
 
-async fn delete_image(
-    _auth: UploadAuth,
-    Path(path): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+async fn delete_image(_auth: ApiAuth, Path(path): Path<String>) -> Result<StatusCode, StatusCode> {
     delete_image_in(
         std::path::Path::new("uploads"),
         strip_wildcard_prefix(&path),
@@ -1622,9 +1671,11 @@ mod tests {
         assert!(html.contains("/assets/app.js"));
         assert!(html.contains("/assets/app.css"));
         assert!(html.contains("id=\"image-grid\""));
-        assert!(html.contains("id=\"token-form\""));
+        assert!(html.contains("id=\"login-form\""));
+        assert!(html.contains("id=\"password-form\""));
         assert!(html.contains("id=\"upload-input\""));
         assert!(html.contains("method=\"post\""));
+        assert!(!html.contains("UPLOAD_TOKEN"));
     }
 
     #[tokio::test]
@@ -1665,6 +1716,12 @@ mod tests {
             let text = std::str::from_utf8(&body).unwrap();
             assert!(!text.contains("http://"), "external url in {uri}");
             assert!(!text.contains("https://"), "external url in {uri}");
+            if uri.ends_with(".js") {
+                assert!(!text.contains("sessionStorage"));
+                assert!(!text.contains("UPLOAD_TOKEN"));
+                assert!(text.contains("/api/session"));
+                assert!(text.contains("X-CSRF-Token"));
+            }
         }
     }
 
@@ -2672,5 +2729,202 @@ mod tests {
             tracker.check("admin", base + std::time::Duration::from_secs(62)),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn must_change_session_is_blocked_but_bearer_token_still_works() {
+        let state = test_auth_state();
+        let app = app_with_auth_state("secret", state);
+        let (_, cookie, _) = login_request(&app, "admin", "").await;
+        let cookie_pair = cookie.unwrap().split(';').next().unwrap().to_string();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("password_change_required"));
+
+        let upload_body = r#"{"base64_img":"data:image/png;base64,iVBORw0KGgo="}"#;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/upload")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(upload_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let upload_info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let uri = upload_info["uri"].as_str().unwrap().to_string();
+        let rel = uri.trim_start_matches("/uploads/").to_string();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["path"] == rel));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/images/{}", rel))
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let _ = tokio::fs::remove_file(std::path::Path::new("uploads").join(&rel)).await;
+    }
+
+    #[tokio::test]
+    async fn bearer_token_does_not_fall_back_to_session_and_is_not_csrf_protected() {
+        let state = test_auth_state();
+        let app = app_with_auth_state("secret", state);
+        let (_, cookie, info) = login_request(&app, "admin", "").await;
+        let cookie_pair = cookie.unwrap().split(';').next().unwrap().to_string();
+        let csrf = info["csrf_token"].as_str().unwrap().to_string();
+        let change_body = r#"{"current_password":"","new_password":"12345678"}"#;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session/password")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie_pair)
+                    .header(CSRF_HEADER, &csrf)
+                    .body(Body::from(change_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let new_cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let new_body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let new_info: serde_json::Value = serde_json::from_slice(&new_body).unwrap();
+        let new_csrf = new_info["csrf_token"].as_str().unwrap().to_string();
+
+        let dir_name = format!("test-{}", Uuid::new_v4());
+        let rel = format!("{}/a.png", dir_name);
+        fs::create_dir_all(std::path::Path::new("uploads").join(&dir_name))
+            .await
+            .unwrap();
+        fs::write(std::path::Path::new("uploads").join(&rel), b"x")
+            .await
+            .unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images")
+                    .header(header::COOKIE, &new_cookie)
+                    .header(header::AUTHORIZATION, "Bearer wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/images/{}", rel))
+                    .header(header::COOKIE, &new_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(std::path::Path::new("uploads").join(&rel).exists());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/images/{}", rel))
+                    .header(header::COOKIE, &new_cookie)
+                    .header(CSRF_HEADER, &new_csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let upload_body = r#"{"base64_img":"data:image/png;base64,iVBORw0KGgo="}"#;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/upload")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &new_cookie)
+                    .header(CSRF_HEADER, &new_csrf)
+                    .body(Body::from(upload_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let upload_info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let uploaded_rel = upload_info["uri"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("/uploads/")
+            .to_string();
+        let _ = fs::remove_file(std::path::Path::new("uploads").join(&uploaded_rel)).await;
+        let _ = fs::remove_dir_all(std::path::Path::new("uploads").join(&dir_name)).await;
     }
 }

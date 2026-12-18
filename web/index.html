@@ -15,22 +15,49 @@
     </div>
     <div id="session-info" class="session" hidden>
       <button id="refresh-button" class="button secondary" type="button">刷新</button>
-      <button id="logout-button" class="button secondary" type="button">退出管理</button>
+      <button id="change-password-button" class="button secondary" type="button">修改密码</button>
+      <button id="logout-button" class="button secondary" type="button">退出登录</button>
     </div>
   </header>
 
   <main class="container">
-    <section id="token-panel" class="panel auth-panel">
-      <h2>连接管理接口</h2>
-      <p class="muted">输入服务启动时配置的 <code>UPLOAD_TOKEN</code>，令牌仅保存在当前浏览器标签页会话中。</p>
-      <form id="token-form" method="post" autocomplete="off">
-        <label for="token-input">管理令牌</label>
-        <div class="token-row">
-          <input id="token-input" name="token" type="password" placeholder="UPLOAD_TOKEN" autocomplete="off" required>
-          <button class="button primary" type="submit">连接</button>
+    <section id="login-panel" class="panel auth-panel">
+      <h2>登录管理界面</h2>
+      <p class="muted">使用管理员账号登录。首次登录密码为空，登录后需要设置新密码。</p>
+      <form id="login-form" method="post" autocomplete="off">
+        <div class="field">
+          <label for="username-input">账号</label>
+          <input id="username-input" name="username" type="text" value="admin" autocomplete="username" required>
         </div>
+        <div class="field">
+          <label for="password-input">密码</label>
+          <input id="password-input" name="password" type="password" placeholder="首次登录可留空" autocomplete="current-password">
+        </div>
+        <button class="button primary" type="submit">登录</button>
       </form>
-      <p id="token-error" class="error" role="alert" hidden></p>
+      <p id="login-error" class="error" role="alert" hidden></p>
+    </section>
+
+    <section id="password-panel" class="panel auth-panel" hidden>
+      <h2 id="password-panel-title">设置新密码</h2>
+      <p id="password-panel-hint" class="muted">首次登录必须设置新密码（8–128 个字符）。</p>
+      <form id="password-form" method="post" autocomplete="off">
+        <div id="current-password-group" class="field" hidden>
+          <label for="current-password-input">当前密码</label>
+          <input id="current-password-input" name="current_password" type="password" autocomplete="current-password">
+        </div>
+        <div class="field">
+          <label for="new-password-input">新密码</label>
+          <input id="new-password-input" name="new_password" type="password" autocomplete="new-password" required>
+        </div>
+        <div class="field">
+          <label for="confirm-password-input">确认新密码</label>
+          <input id="confirm-password-input" name="confirm_password" type="password" autocomplete="new-password" required>
+        </div>
+        <button class="button primary" type="submit">保存新密码</button>
+      </form>
+      <p id="password-error" class="error" role="alert" hidden></p>
+      <button id="password-cancel-button" class="button secondary" type="button" hidden>返回图片管理</button>
     </section>
 
     <section id="manager-panel" hidden>
