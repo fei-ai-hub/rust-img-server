@@ -1057,6 +1057,7 @@ mod tests {
     #[tokio::test]
     async fn list_images_requires_auth() {
         let canary = format!("canary-{}.png", Uuid::new_v4());
+        fs::create_dir_all("uploads").await.unwrap();
         let canary_path = std::path::Path::new("uploads").join(&canary);
         fs::write(&canary_path, b"x").await.unwrap();
 
@@ -1138,6 +1139,7 @@ mod tests {
     #[tokio::test]
     async fn delete_image_requires_auth() {
         let canary = format!("canary-{}.png", Uuid::new_v4());
+        fs::create_dir_all("uploads").await.unwrap();
         let canary_path = std::path::Path::new("uploads").join(&canary);
         fs::write(&canary_path, b"x").await.unwrap();
 
