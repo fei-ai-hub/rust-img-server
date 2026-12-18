@@ -1,3 +1,7 @@
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
 use async_trait::async_trait;
 use axum::{
     body::{Bytes, Empty},
@@ -23,6 +27,178 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_CSS: &str = include_str!("../web/app.css");
 const APP_JS: &str = include_str!("../web/app.js");
 const STATIC_CSP: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";
+const DEFAULT_ADMIN_USERNAME: &str = "admin";
+const AUTH_FILE_ENV: &str = "RUST_IMG_SERVER_AUTH_FILE";
+const AUTH_FILE_DEFAULT: &str = "data/auth.json";
+const MIN_PASSWORD_CHARS: usize = 8;
+const MAX_PASSWORD_CHARS: usize = 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct AuthRecord {
+    username: String,
+    password_hash: Option<String>,
+    must_change_password: bool,
+}
+
+impl Default for AuthRecord {
+    fn default() -> Self {
+        Self {
+            username: DEFAULT_ADMIN_USERNAME.to_string(),
+            password_hash: None,
+            must_change_password: true,
+        }
+    }
+}
+
+fn validate_new_password(new_password: &str, current_password: &str) -> Result<(), &'static str> {
+    let length = new_password.chars().count();
+    if !(MIN_PASSWORD_CHARS..=MAX_PASSWORD_CHARS).contains(&length) {
+        return Err("password must be between 8 and 128 characters");
+    }
+    if new_password == current_password {
+        return Err("new password must differ from current password");
+    }
+    Ok(())
+}
+
+fn hash_password(password: &str) -> Result<String, String> {
+    let mut salt_bytes = [0u8; 16];
+    getrandom::getrandom(&mut salt_bytes)
+        .map_err(|error| format!("failed to generate password salt: {}", error))?;
+    let salt = SaltString::encode_b64(&salt_bytes)
+        .map_err(|error| format!("failed to encode password salt: {}", error))?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|error| format!("failed to hash password: {}", error))
+}
+
+fn verify_password(password: &str, hash: &str) -> bool {
+    match PasswordHash::new(hash) {
+        Ok(parsed) => Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
+async fn load_auth_record(path: &std::path::Path) -> Result<AuthRecord, String> {
+    match fs::read_to_string(path).await {
+        Ok(content) => {
+            let record: AuthRecord = serde_json::from_str(&content).map_err(|error| {
+                format!("failed to parse auth state {}: {}", path.display(), error)
+            })?;
+            if record.username.trim().is_empty() {
+                return Err(format!(
+                    "invalid auth state {}: username is empty",
+                    path.display()
+                ));
+            }
+            if !record.must_change_password && record.password_hash.is_none() {
+                return Err(format!(
+                    "invalid auth state {}: password hash missing",
+                    path.display()
+                ));
+            }
+            Ok(record)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(AuthRecord::default()),
+        Err(error) => Err(format!(
+            "failed to read auth state {}: {}",
+            path.display(),
+            error
+        )),
+    }
+}
+
+async fn save_auth_record(path: &std::path::Path, record: &AuthRecord) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).await.map_err(|error| {
+                format!(
+                    "failed to create auth state directory {}: {}",
+                    parent.display(),
+                    error
+                )
+            })?;
+        }
+    }
+    let content = serde_json::to_vec_pretty(record)
+        .map_err(|error| format!("failed to serialize auth state: {}", error))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("auth.json");
+    let temp_path = path.with_file_name(format!(".{}.{}.tmp", file_name, Uuid::new_v4()));
+    fs::write(&temp_path, content).await.map_err(|error| {
+        format!(
+            "failed to write auth state temp file {}: {}",
+            temp_path.display(),
+            error
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+            .await
+            .map_err(|error| {
+                format!(
+                    "failed to set permissions on auth state {}: {}",
+                    temp_path.display(),
+                    error
+                )
+            })?;
+    }
+    if let Err(error) = fs::rename(&temp_path, path).await {
+        let _ = fs::remove_file(&temp_path).await;
+        return Err(format!(
+            "failed to replace auth state {}: {}",
+            path.display(),
+            error
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct AuthState {
+    path: Arc<std::path::PathBuf>,
+    record: Arc<tokio::sync::Mutex<AuthRecord>>,
+    cookie_secure: bool,
+}
+
+impl AuthState {
+    fn new(path: std::path::PathBuf, record: AuthRecord, cookie_secure: bool) -> Self {
+        Self {
+            path: Arc::new(path),
+            record: Arc::new(tokio::sync::Mutex::new(record)),
+            cookie_secure,
+        }
+    }
+
+    async fn load(path: std::path::PathBuf, cookie_secure: bool) -> Result<Self, String> {
+        let record = load_auth_record(&path).await?;
+        Ok(Self::new(path, record, cookie_secure))
+    }
+
+    async fn record_snapshot(&self) -> AuthRecord {
+        self.record.lock().await.clone()
+    }
+
+    async fn update_password_hash(&self, new_password: String) -> Result<AuthRecord, String> {
+        let password_hash = tokio::task::spawn_blocking(move || hash_password(&new_password))
+            .await
+            .map_err(|error| format!("password hashing task failed: {}", error))??;
+        let mut record = self.record.lock().await;
+        let mut updated = record.clone();
+        updated.password_hash = Some(password_hash);
+        updated.must_change_password = false;
+        save_auth_record(&self.path, &updated).await?;
+        *record = updated.clone();
+        Ok(updated)
+    }
+}
 
 fn static_response(content_type: &'static str, body: &'static str) -> Response<Body> {
     let mut response = Response::new(Body::from(body));
@@ -1595,5 +1771,81 @@ mod tests {
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         drop(held);
+    }
+
+    #[test]
+    fn validate_new_password_enforces_length_and_difference() {
+        assert!(validate_new_password("1234567", "").is_err());
+        assert!(validate_new_password("12345678", "").is_ok());
+        assert!(validate_new_password(&"a".repeat(128), "").is_ok());
+        assert!(validate_new_password(&"a".repeat(129), "").is_err());
+        assert!(validate_new_password("12345678", "12345678").is_err());
+        assert!(validate_new_password("密码密码密码密码", "").is_ok());
+    }
+
+    #[test]
+    fn hash_password_verifies_and_uses_unique_salt() {
+        let first = hash_password("correct horse").unwrap();
+        let second = hash_password("correct horse").unwrap();
+        assert_ne!(first, second);
+        assert!(verify_password("correct horse", &first));
+        assert!(!verify_password("wrong horse", &first));
+    }
+
+    #[tokio::test]
+    async fn auth_record_missing_file_defaults_to_empty_password_admin() {
+        let path = std::env::temp_dir().join(format!("img-auth-missing-{}.json", Uuid::new_v4()));
+        let record = load_auth_record(&path).await.unwrap();
+        assert_eq!(record, AuthRecord::default());
+        assert_eq!(record.username, "admin");
+        assert!(record.password_hash.is_none());
+        assert!(record.must_change_password);
+    }
+
+    #[tokio::test]
+    async fn auth_record_save_and_load_roundtrip_with_0600_permissions() {
+        let dir = std::env::temp_dir().join(format!("img-auth-dir-{}", Uuid::new_v4()));
+        let path = dir.join("auth.json");
+        let mut record = AuthRecord::default();
+        record.password_hash = Some(hash_password("newpass123").unwrap());
+        record.must_change_password = false;
+        save_auth_record(&path, &record).await.unwrap();
+        assert_eq!(load_auth_record(&path).await.unwrap(), record);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn auth_record_invalid_json_is_an_error() {
+        let path = std::env::temp_dir().join(format!("img-auth-bad-{}.json", Uuid::new_v4()));
+        tokio::fs::write(&path, b"{not-json").await.unwrap();
+        assert!(load_auth_record(&path).await.is_err());
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn auth_state_update_password_hash_persists_and_clears_must_change() {
+        let dir = std::env::temp_dir().join(format!("img-auth-state-{}", Uuid::new_v4()));
+        let path = dir.join("auth.json");
+        let state = AuthState::load(path.clone(), false).await.unwrap();
+        let updated = state
+            .update_password_hash("my-new-pass".to_string())
+            .await
+            .unwrap();
+        assert!(!updated.must_change_password);
+        let reloaded = load_auth_record(&path).await.unwrap();
+        assert_eq!(reloaded, updated);
+        assert!(verify_password(
+            "my-new-pass",
+            reloaded.password_hash.as_deref().unwrap()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
