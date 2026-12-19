@@ -10,10 +10,12 @@
 
 ## Task 2: 新接口与访问协商
 
-- `GET /i/{id}`：按数据库记录返回原图/WebP，`Vary: Accept`、公开长缓存；失败回退原图。
+- `GET /i/{id}`：单 URL 自动输出最佳格式（PNG/JPEG 懒生成缓存 WebP，WebP 原样，GIF 保留原图，失败回退原图），无 `Vary`、公开长缓存；`GET /i/{id}/original` 固定返回原图字节。
 - 新上传 `POST /api/v2/images`：二进制 body、Content-Type/格式校验、大小/并发/超时限制、201 返回。
 - 新列表/缩略图/删除 `/api/v2/images*`，统一受 `/api/*` 中间层 `private, no-store`。
 - 旧 `GET /uploads/*path` 移除 WebP 协商/Vary；旧 `/api/images` 暴露 `id`/`url`。
+
+> 最终实现：去掉按 `Accept` 协商与独立的 `/i/{id}/webp` 变体路由，改为 `/i/{id}` 统一最佳格式 + `/i/{id}/original` 原图地址；v2 API 字段为 `original_url`（无 `webp_url`）。
 
 ## Task 3: 前端、测试与文档
 

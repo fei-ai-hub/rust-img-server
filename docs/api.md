@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | 管理/会话/上传/缩略图 API（v2 + 旧版） | `/api/*`（`/api/v2/images*`、`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*`） | `private, no-store` | **不缓存 / 绕过缓存** |
 | 兼容别名 | `POST /upload`（同 `/api/upload`）；`GET /thumbnail?path=...`（`307` 到 `/api/thumbnail?path=...`）；`/thumbnails/*path`（`404`） | `no-store` | 不缓存 |
-| 新公开图片 | `GET /i/{id}`（无扩展名原图）、`GET /i/{id}/webp`（WebP 变体） | `public, max-age=31536000, immutable`（无 `Vary`） | 可长缓存；按 URL 区分格式，无需请求头缓存键 |
+| 新公开图片 | `GET /i/{id}`（统一最佳格式：PNG/JPEG→WebP、WebP 原样、GIF 保留）、`GET /i/{id}/original`（原图字节） | `public, max-age=31536000, immutable`（无 `Vary`） | 可长缓存；按 URL 缓存，PNG/JPEG 的 WebP 响应随 `/i/{id}` 走 CDN，无需请求头缓存键 |
 | 旧公开图片（迁移期） | `GET /uploads/*path` | `public, max-age=31536000, immutable`；固定原图、无 `Vary` | 可长缓存，迁移完成后移除 |
 | Web 静态资源 | `/`、`/assets/app.css`、`/assets/app.js` | `no-cache` | `/` 遵循源站或部署后清理；`/assets/*` 按含 `?v=` 完整 URL 缓存 |
 | 健康检查 | `/healthz`、`/readyz` | `no-store` | 不缓存 |
@@ -24,7 +24,7 @@
 - 如果请求带有 `Authorization` 头，则只按 Bearer token 校验，不会回退到 Cookie 会话。
 - 会话处于 `must_change_password=true` 时，访问 `/api/*` 业务接口（含 `/api/v2/images*`、`GET /api/images`、`DELETE /api/images/*path`、`POST /api/upload` 及 `/upload` 别名）返回 `403` 和 `{"error":"password_change_required"}`。
 - 所有 `/api/*` 响应（含错误响应）均带 `Cache-Control: private, no-store`；`/healthz`、`/readyz` 带 `Cache-Control: no-store`。
-- `GET /i/{id}`、`GET /i/{id}/webp`、`GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
+- `GET /i/{id}`、`GET /i/{id}/original`、`GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
 - 元数据索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存默认 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存默认 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖）；这些文件不属于公开上传目录。
 
 
@@ -115,7 +115,7 @@ Content-Type: image/png | image/jpeg | image/webp | image/gif
 {
   "id": "77bf6b4110714b798b9b77259e3e1356",
   "url": "/i/77bf6b4110714b798b9b77259e3e1356",
-  "webp_url": "/i/77bf6b4110714b798b9b77259e3e1356/webp",
+  "original_url": "/i/77bf6b4110714b798b9b77259e3e1356/original",
   "thumbnail_url": "/api/v2/images/77bf6b4110714b798b9b77259e3e1356/thumbnail",
   "path": "2026/12/19/77bf6b4110714b798b9b77259e3e1356.png",
   "legacy_uri": "/uploads/2026/12/19/77bf6b4110714b798b9b77259e3e1356.png",
@@ -127,7 +127,7 @@ Content-Type: image/png | image/jpeg | image/webp | image/gif
 }
 ```
 
-错误响应：`400`（空 body、格式非法、与 Content-Type 不匹配）、`401`（鉴权失败）、`408 / 413 / 429`（同旧上传限制）、`415`（Content-Type 不支持/缺失）、`500`（落盘或索引失败）。
+其中 `url` 为统一公开链接（自动输出最佳格式），`original_url` 为原图字节地址。错误响应：`400`（空 body、格式非法、与 Content-Type 不匹配）、`401`（鉴权失败）、`408 / 413 / 429`（同旧上传限制）、`415`（Content-Type 不支持/缺失）、`500`（落盘或索引失败）。
 
 ### `POST /api/upload`（旧版兼容）
 
@@ -174,29 +174,25 @@ Content-Type: application/json
 
 ## 读取图片
 
-### `GET /i/{id}`（新公开原图地址）
+### `GET /i/{id}`（新公开统一访问地址）
 
-公开接口，无需鉴权。`id` 为数据库中的 32 位 hex 图片 ID（无扩展名 URL）。**始终返回原始文件字节**与数据库记录的原始 MIME，不随 `Accept` 改变。
+公开接口，无需鉴权。`id` 为数据库中的 32 位 hex 图片 ID（无扩展名 URL）。**始终返回最佳可用格式，不随 `Accept` 变化**：
 
-成功响应 `200 OK`：
-
-- 响应体为原图字节流，带 `Content-Length`
-- `Content-Type` 为存储的原始类型（`image/png` / `image/jpeg` / `image/gif` / `image/webp`）
-- `Cache-Control: public, max-age=31536000, immutable`
-- `X-Content-Type-Options: nosniff`
-- 不带 `Vary`
-
-错误响应：`404`（ID 不存在/非法、文件不存在或非普通文件）。
-
-### `GET /i/{id}/webp`（WebP 变体地址）
-
-公开接口，无需鉴权。用于需要 WebP 的浏览器/前端（如 `<picture>` 或直接使用 API 返回的 `webp_url`），**通过独立 URL 区分格式，不依赖 `Accept` 或 CDN 请求头缓存键**。
-
-- 源图为 `image/png`/`image/jpeg`：懒生成并缓存 WebP（质量 80，保留透明），返回 `Content-Type: image/webp`、`Cache-Control: public, max-age=31536000, immutable`、无 `Vary`；转换/缓存写入失败时回退原图字节与原 MIME。
-- 源图已是 `image/webp`：原样返回 WebP。
-- 源图为 GIF 或其他不支持转换格式：返回 `406 Not Acceptable`（不缓存 200），调用方应回退到 `/i/{id}`。
-- `id` 不存在/非法、文件不存在/非普通文件：`404`。
+- 源图为 `image/png`/`image/jpeg`：懒生成并缓存 WebP（质量 80，保留透明，缓存 `data/webp/`），成功返回 `Content-Type: image/webp`；转换/缓存写入失败时回退原图字节与原 MIME。
+- 源图已是 `image/webp`：原样返回 `image/webp`。
+- 源图为 `image/gif`：保留原始 GIF 动图，返回 `image/gif`（不转 WebP）。
+- 响应带 `Content-Length`、`Content-Type`（实际输出类型）、`Cache-Control: public, max-age=31536000, immutable`、`X-Content-Type-Options: nosniff`，**不带 `Vary`**。
+- CDN 缓存 `/i/{id}` 的响应即为该统一格式；PNG/JPEG 源图的 WebP 响应由 CDN 按该 URL 直接缓存和分发，无需 `Accept` 或 HTTP 请求头缓存键。
+- 错误响应：`404`（ID 不存在/非法、文件不存在或非普通文件）。
 - 缩略图与 WebP 转换仍共享 `spawn_blocking` 和总并发上限 2。
+
+前端与复制链接统一使用该 URL；不再提供独立的 `/i/{id}/webp` 变体路由（访问返回 `404`）。
+
+### `GET /i/{id}/original`（原图地址）
+
+公开接口，无需鉴权。始终返回原始文件字节与数据库记录的原始 MIME（`image/png` / `image/jpeg` / `image/gif` / `image/webp`），不随 `Accept` 改变；用于脚本或需要原始字节的调用场景。
+
+成功响应 `200 OK`：响应体为原图字节流，带 `Content-Length`、`X-Content-Type-Options: nosniff`、`Cache-Control: public, max-age=31536000, immutable`，不带 `Vary`。错误响应：`404`（ID 不存在/非法、文件不存在或非普通文件）。
 
 ### `GET /uploads/*path`（旧版兼容，迁移期保留）
 
@@ -262,7 +258,7 @@ Content-Type: application/json
     {
       "id": "77bf6b4110714b798b9b77259e3e1356",
       "url": "/i/77bf6b4110714b798b9b77259e3e1356",
-      "webp_url": "/i/77bf6b4110714b798b9b77259e3e1356/webp",
+      "original_url": "/i/77bf6b4110714b798b9b77259e3e1356/original",
       "thumbnail_url": "/api/v2/images/77bf6b4110714b798b9b77259e3e1356/thumbnail",
       "path": "2026/12/19/77bf6b4110714b798b9b77259e3e1356.png",
       "legacy_uri": "/uploads/2026/12/19/77bf6b4110714b798b9b77259e3e1356.png",
