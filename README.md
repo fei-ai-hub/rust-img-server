@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/fei-ai-hub/rust-img-server/actions/workflows/ci.yml/badge.svg)](https://github.com/fei-ai-hub/rust-img-server/actions/workflows/ci.yml)
 
-当前版本：`v1.6.0`。
+当前版本：`v1.7.0`。
 
 一个单文件 Rust/axum 图片上传与读取服务：新上传接口 `POST /api/v2/images` 校验 token/会话后接收原始二进制图片并落盘，公开访问地址 `GET /i/{id}` 不带扩展名并按 `Accept` 返回原图或 WebP；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
 
@@ -74,7 +74,7 @@ SQLite 索引默认位于 `data/images.db`，缩略图缓存位于 `data/thumbna
 
 生产部署只拉取已发布镜像，不在部署节点构建源码。默认仅监听 `127.0.0.1:3000`；公网访问必须前置 Caddy、Nginx 等 TLS 反向代理。
 
-镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/rust-img-server:v1.6.0`，不要使用 `latest` 或省略 tag。
+镜像在 `compose.yaml` 中固定为 `ghcr.io/fei-ai-hub/rust-img-server:v1.7.0`，不要使用 `latest` 或省略 tag。
 
 ```bash
 cp .env.example .env
