@@ -114,7 +114,21 @@ docker compose start rust-img-server
 
 恢复后验证 `/readyz` 和一次上传/读取测试。
 
-## 7. 健康检查与排障
+## 7. CDN 加速配置
+
+本服务可能部署在 CDN（如腾讯云 EdgeOne、https://pic.feilewu.cn/）之后。接口已按缓存策略统一分类：
+
+| 分类 | 路径 | 源站缓存头 | CDN 要求 |
+| --- | --- | --- | --- |
+| 管理/鉴权/上传/缩略图 API | `/api/*` | `private, no-store` | **不缓存 / 绕过缓存** |
+| 公开图片资源 | `/uploads/*path` | `public, max-age=31536000, immutable`；`Vary: Accept` | 可长缓存，需按 `Accept` 区分 WebP/原图 |
+| Web 静态资源 | `/`、`/assets/*` | `no-cache` | `/assets/*` 按含 `?v=` 的完整 URL 缓存；`/` 遵循源站或部署后清理 |
+| 健康检查 | `/healthz`、`/readyz` | `no-store` | 不缓存 |
+
+- **关键要求**：必须在 CDN 控制台配置 `/api/*` 不缓存，不能只依赖源站 `Cache-Control`。如果 CDN 开启“忽略源站 Cache-Control / 缓存全部 200”，已鉴权的 `/api/images`、`/api/thumbnail` 响应可能被边缘缓存并泄露给未鉴权访问。
+- EdgeOne 推荐规则、旧路径迁移和自检命令见 [docs/cdn.md](cdn.md)；每次发布后确认 `/` 已刷新到新的 `?v=` 静态资源版本。
+
+## 8. 健康检查与排障
 
 ```bash
 docker compose logs -f --tail=100 rust-img-server
@@ -129,6 +143,7 @@ curl http://127.0.0.1:3000/readyz
 - 首次改密提示保存失败/500：确认 `/srv/rust-img-server/data` 存在且属主为 `1000:1000` 可写。
 - 启动失败且日志提示 media db / sqlite / 创建目录失败：确认 `/srv/rust-img-server/data` 属主为 `1000:1000` 且可写；数据库损坏时不要静默删除，先停止容器并保留现场，用备份恢复数据目录，或确认可重建索引后删除 `images.db`（启动会扫描 `uploads/` 重新对账，但账号状态 `auth.json` 不在此文件）。
 - 缩略图返回 500：多为原图损坏或无法解码，或 `data/thumbnails` 不可写；检查容器日志中的 `image transform failed` 与磁盘空间。原图请求仍可用；WebP 转换失败会自动回退原图。
+- CDN 后出现未鉴权访问 `/api/*` 返回 200 或旧页面/旧脚本：检查 CDN 是否为 `/api/*` 配置了不缓存、是否缓存了旧 `/` 或忽略静态资源查询串；按 [docs/cdn.md](cdn.md) 修正规则并清理 CDN 缓存。
 - 缓存占用排查：`du -sh /srv/rust-img-server/data/thumbnails /srv/rust-img-server/data/webp`；缓存随删除原图自动清理，可停机后手工清理这两个缓存目录（会自动重新生成）。
 - 拉取镜像失败：原样报告错误并停止，不要改用本地构建或其他 registry。
 - Compose healthcheck 使用镜像内的 `wget -qO- http://127.0.0.1:3000/readyz`。

@@ -1,6 +1,6 @@
 ---
 name: img-server-dev
-description: Build, run, test, and smoke-test rust-img-server — a single-file Rust/axum 0.3 image server. Use when changing src/main.rs, running cargo commands, or verifying /upload and /uploads behaviour.
+description: Build, run, test, and smoke-test rust-img-server — a single-file Rust/axum 0.3 image server. Use when changing src/main.rs, running cargo commands, or verifying /api/* and /uploads behaviour.
 ---
 
 # rust-img-server 开发
@@ -36,11 +36,13 @@ UPLOAD_TOKEN=secret cargo run --bin img-server
 
 ## 接口契约
 
-- `POST /upload`，`Authorization: Bearer <UPLOAD_TOKEN>`，JSON：
+- 管理/鉴权/动态接口统一在 `/api/*`（`POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...`、`/api/session*`），全部强制 `Cache-Control: private, no-store`；CDN 必须对 `/api/*` 不缓存，详见 `docs/cdn.md`。
+- `POST /api/upload`（旧 `POST /upload` 兼容别名），`Authorization: Bearer <UPLOAD_TOKEN>`，JSON：
   `{"base64_img":"data:image/png;base64,..."}`
   支持 png / webp / jpg / jpeg / gif；写 `uploads/YYYY/MM/DD/<uuid>.<ext>`，返回 `{"uri":"/uploads/..."}`。
-- `GET /uploads/*path` 公开、无鉴权，从工作目录下的 `uploads/` 读取；流式返回，按扩展名设置 `Content-Type` 并带 `X-Content-Type-Options: nosniff`。
-- `GET /healthz`、`GET /readyz` 公开，返回 `{"status":"ok"}` / `{"status":"ready"}`，Compose healthcheck 使用 `/readyz`。
+- `GET /api/thumbnail?path=<urlencoded>` 受鉴权保护；旧 `GET /thumbnail?path=...` 返回 `307` 到 `/api/thumbnail`，旧 `/thumbnails/*path` 已移除。
+- `GET /uploads/*path` 公开、无鉴权，从工作目录下的 `uploads/` 读取；流式返回，按扩展名设置 `Content-Type` 并带 `X-Content-Type-Options: nosniff`、`Vary: Accept`，可被 CDN 长缓存。
+- `GET /healthz`、`GET /readyz` 公开，返回 `{"status":"ok"}` / `{"status":"ready"}` 并带 `Cache-Control: no-store`，Compose healthcheck 使用 `/readyz`。
 - 失败语义：未带/错 token → `401`（带 `WWW-Authenticate: Bearer`）；JSON 非法或类型不支持 → `400`；请求体超 10 MiB 或图片超 7 MiB → `413`；上传 body 读取超 30 秒 → `408`；上传并发已满且排队 2 秒 → `429`（带 `Retry-After: 1`）。
 
 冒烟测试：

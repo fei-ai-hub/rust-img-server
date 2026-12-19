@@ -1,0 +1,72 @@
+# CDN 加速与接口缓存分类
+
+本服务按“是否允许 CDN / 共享缓存”统一划分请求路径。核心原则：
+
+- **动态与受保护接口统一放在 `/api/*`**：所有 `/api/*` 响应由路由层统一强制加上 `Cache-Control: private, no-store`，CDN 必须对 `/api/*` 不缓存（绕过缓存）。
+- **公开图片内容单独放在 `/uploads/*path`**：可被 CDN 长缓存；但响应带 `Vary: Accept`，CDN 需要区分 WebP 与原图表示。
+- **健康检查保留根路径 `/healthz`、`/readyz`**：方便 Compose / 负载均衡探活，响应 `Cache-Control: no-store`，CDN 不缓存。
+- **Web 静态资源**：`/` 与 `/assets/*` 源站 `Cache-Control: no-cache`，其中 `index.html` 引用的 CSS/JS 带版本查询参数（如 `?v=1.5.1`），升级后 URL 自动变化。
+
+## 接口分类
+
+| 分类 | 路径 | 鉴权 | 源站 `Cache-Control` | CDN 建议 |
+| --- | --- | --- | --- | --- |
+| 管理 / 会话 / 图片操作 API | `GET /api/images`、`DELETE /api/images/*path`、`POST /api/upload`、`GET /api/thumbnail?path=...`、`GET/POST/DELETE /api/session`、`POST /api/session/password` | Bearer token 或会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`） | `private, no-store` | **不缓存 / 绕过缓存** |
+| 旧版兼容别名 | `POST /upload`（同 `/api/upload`）；`GET /thumbnail?path=...`（`307` 跳转到 `/api/thumbnail?path=...`）；`GET /thumbnails/*path`（已移除，返回 `404`） | 同对应正式接口 | `no-store` | **不缓存 / 绕过缓存**；新接入只用 `/api/*` |
+| 公开图片资源 | `GET /uploads/*path` | 无 | `public, max-age=31536000, immutable`；`Vary: Accept` | 可长缓存，**必须区分 `Accept`（WebP/原图）** |
+| Web 界面静态资源 | `GET /`、`GET /assets/app.css`、`GET /assets/app.js` | 无 | `no-cache` | `/` 遵循源站或部署后清理；`/assets/*` 按含 `?v=` 的完整 URL 缓存 |
+| 健康检查 | `GET /healthz`、`GET /readyz` | 无 | `no-store` | **不缓存** |
+
+### 路径约定
+
+- **`/api/*`**：只放管理、鉴权、上传、缩略图等需要动态处理/鉴权的接口；不要把受保护接口放到根路径或其他可被静态规则命中的路径。
+- **`/api/thumbnail?path=<urlencoded>`**：受保护的缩略图接口。使用无图片扩展名的查询参数路径，避免 CDN 按图片扩展名强制缓存。旧 `/thumbnail?path=...` 返回 `307` 到 `/api/thumbnail?path=...`；旧 `/thumbnails/*path` 已移除。
+- **`/api/upload`**：上传图片正式路径；旧 `POST /upload` 保留兼容，行为相同。
+- **`/uploads/*path`**：唯一的公开图片内容路径，支持 CDN 加速；不要把 API 或敏感文件放到 `uploads/`。
+- **`/healthz`、`/readyz`**：运维探活路径，不迁入 `/api/`，但响应禁止缓存。
+
+## CDN 配置建议（EdgeOne / Nginx 通用）
+
+CDN 的缓存规则优先级高于源站响应头。**不能只依赖源站的 `Cache-Control: private, no-store`**；如果在 CDN 上配置了“忽略源站 Cache-Control”或“缓存全部 200 响应”，已鉴权的 `/api/images`、`/api/thumbnail` 响应可能被边缘缓存并返回给未鉴权请求。
+
+### 推荐规则（按优先级从高到低）
+
+1. **`/api/*`：不缓存（绕过 CDN 缓存，强制回源）**
+   - 匹配路径前缀 `/api/`，缓存行为设为“不缓存”，不要开启“忽略源站 Cache-Control”。
+   - 覆盖：`/api/images`、`/api/images/*`、`/api/upload`、`/api/thumbnail`、`/api/session`、`/api/session/password`。
+2. **旧兼容路径：不缓存**
+   - `/upload`、`/thumbnail`（`307`）、`/thumbnails/*`（`404`）全部绕过缓存。
+3. **`/healthz`、`/readyz`：不缓存**
+4. **`/`：遵循源站 `no-cache`，或不缓存**
+   - 如果设置为短 TTL，每次发布后必须清理 `/` 缓存，否则旧 HTML 可能继续引用旧版本静态资源。
+5. **`/assets/*`：按完整 URL（包含查询串）缓存**
+   - 保留查询串作为缓存键的一部分（`app.js?v=...`）；每次发布新版本会更换 `?v=`，无需清理旧 JS/CSS。
+   - 不要忽略查询串，否则会命中旧版本脚本。
+6. **`/uploads/*`：公开图片可长缓存（例如 7–30 天）**
+   - **必须正确处理 `Vary: Accept`**：本服务会按 `Accept` 返回 WebP（`image/webp`）或原图。请在 CDN 缓存键中纳入 `Accept`（至少区分“包含 `image/webp`”与“其他”），或选择对 `/uploads/*` 不缓存，避免把 WebP 响应发给不支持 WebP 的客户端或反之。
+   - 如果 CDN 的缓存键配置不支持请求头，请先对 `/uploads/*` 关闭强制缓存，确认后再调整。
+
+### EdgeOne 检查清单
+
+- [ ] `/api/*` 规则为“不缓存 / 绕过缓存”，且没有开启“忽略源站 Cache-Control”。
+- [ ] `/thumbnail`、`/upload`、`/healthz`、`/readyz` 不缓存。
+- [ ] `/assets/*` 缓存键包含查询串（保留 `?v=`）。
+- [ ] `/uploads/*` 缓存键区分 `Accept`，或关闭缓存。
+- [ ] 修改规则后清理一次站点缓存（尤其旧 `/thumbnails/*`、`/thumbnail`、`/api/*` 已缓存响应）。
+- [ ] 发布后验证未鉴权请求 `/api/images`、`/api/thumbnail?path=...` 始终返回 `401`，不会在鉴权请求之后命中缓存返回 `200`。
+
+### 快速自检命令
+
+```bash
+# 1) 健康检查不可缓存
+curl -sSI https://<domain>/healthz | grep -i cache-control   # no-store
+
+# 2) 管理 API 未鉴权必须 401，且响应带 private, no-store
+curl -sSI https://<domain>/api/images | grep -iE 'HTTP/|cache-control|www-authenticate'
+curl -sSI 'https://<domain>/api/thumbnail?path=x.png' | grep -iE 'HTTP/|cache-control'
+
+# 3) 先鉴权请求 200，再未鉴权请求必须仍是 401（防止共享缓存泄漏）
+# 4) 公开图片带/不带 Accept: image/webp 的 Content-Type 与 Vary 正确
+curl -sSI https://<domain>/uploads/<path>.png | grep -iE 'content-type|vary|cache-control'
+curl -sSI -H 'Accept: image/webp' https://<domain>/uploads/<path>.png | grep -iE 'content-type|vary'
+```

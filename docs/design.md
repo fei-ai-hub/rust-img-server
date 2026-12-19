@@ -4,9 +4,9 @@
 
 `rust-img-server` 是一个单进程、单文件的 Rust/axum 0.3 图片服务：
 
-- `POST /upload`：校验 `UPLOAD_TOKEN`/会话后接收 base64 data URL，解码并写入 `uploads/YYYY/MM/DD/<uuid>.<ext>`，同步写入 SQLite 索引，返回 `{"uri":"/uploads/..."}`。
+- `POST /api/upload`（旧 `POST /upload` 兼容别名）：校验 `UPLOAD_TOKEN`/会话后接收 base64 data URL，解码并写入 `uploads/YYYY/MM/DD/<uuid>.<ext>`，同步写入 SQLite 索引，返回 `{"uri":"/uploads/..."}`。
 - `GET /uploads/*path`：公开读取图片；显式 `Accept: image/webp` 且源为 png/jpg/jpeg 时懒生成缓存 WebP，否则原样返回原图。
-- `GET /thumbnail?path=...`：受鉴权保护，懒生成并缓存 JPEG 缩略图。
+- `GET /api/thumbnail?path=...`：受鉴权保护，懒生成并缓存 JPEG 缩略图。
 - `GET /healthz`、`GET /readyz`：供 Compose healthcheck 和负载均衡探活。
 - `GET /`、`GET /assets/app.css`、`GET /assets/app.js`：内嵌的图片管理 Web 界面静态资源。
 - `GET /api/images`、`DELETE /api/images/*path`：受 Bearer `UPLOAD_TOKEN` 或会话 Cookie 保护的图片分页/搜索列表与删除管理接口（列表数据来自 SQLite 索引）。
@@ -24,10 +24,14 @@ HTTP 请求
   ├── /api/session*            → 账号密码登录/会话/改密/登出
   ├── /api/images              → Bearer token 或会话 Cookie → MediaStore/SQLite 分页或全量查询
   ├── /api/images/*path        → Bearer token 或会话 Cookie(+CSRF) → 普通图片文件校验 → 删除并清理索引/缓存
-  ├── /thumbnail?path=...      → Bearer token 或会话 Cookie → MediaStore 懒生成/读取 JPEG 缩略图
-  ├── /upload                  → Bearer token 或会话 Cookie(+CSRF) + UploadPermit + UploadBody → 解码落盘 → SQLite 索引
+  ├── /api/thumbnail?path=...  → Bearer token 或会话 Cookie → MediaStore 懒生成/读取 JPEG 缩略图
+  ├── /api/upload              → Bearer token 或会话 Cookie(+CSRF) + UploadPermit + UploadBody → 解码落盘 → SQLite 索引
+  ├── /api/session*            → 账号密码登录/会话/改密/登出
+  ├── /upload, /thumbnail      → 兼容别名（旧上传 / 307 跳转到 /api/thumbnail）
   └── /uploads/*path           → 路径校验 → Accept 协商（可选 WebP 缓存）→ tokio::fs 流式响应
 ```
+
+API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponseLayer` 强制所有响应（含错误响应）写入 `Cache-Control: private, no-store`；这保证动态/受保护接口在接入 CDN 时按统一路径分类绕过缓存。完整 CDN 规则见 [docs/cdn.md](cdn.md)。
 
 依赖刻意保持旧版本兼容：`axum 0.3`、`hyper 0.14`、`base64 0.13`、`uuid 0.8`、`tokio 1`；新增 `rusqlite`（bundled SQLite）、`image`（png/jpeg/gif/webp 编解码）与 `webp`（libwebp 编码）。新增代码需遵循 axum 0.3 的 `FromRequest`/`RequestParts`/`AddExtensionLayer` API，不要照搬后续版本的 `State` 写法。
 
@@ -37,7 +41,8 @@ HTTP 请求
 - token 包装为 `TokenConfig`，通过 `AddExtensionLayer` 注入请求扩展。
 - `UploadAuth` 实现 `FromRequest`，仅接受 `Authorization: Bearer <token>`，使用手写常量时间比较；失败统一返回 `401` 并带 `WWW-Authenticate: Bearer`。该类型保留供 Bearer 兼容路径和既有测试使用。
 - `ApiAuth` 实现双鉴权：请求存在 `Authorization` 头时只校验 Bearer token（不回退 Cookie）；否则校验 `img_server_session` Cookie 会话，必须是已改密会话且非安全方法带正确 `X-CSRF-Token`。Bearer token 路径行为与之前一致。
-- `GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 不挂鉴权。
+- `/api/*` 管理接口（包括 `/api/upload`、`/api/thumbnail?path=...`、`/api/images`、`/api/session*`）统一按 `ApiAuth` 保护；`/upload`、`/thumbnail` 仅为旧兼容别名（其中 `/thumbnail` 返回 `307` 到 `/api/thumbnail`）。
+- `GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 不挂鉴权；`/healthz`、`/readyz` 响应 `Cache-Control: no-store`。
 
 ## 上传流程与资源限制
 
@@ -61,7 +66,7 @@ HTTP 请求
 
 ## 缩略图与 WebP 协商
 
-- 缩略图：`GET /thumbnail?path=...` 需要 `ApiAuth`，校验 URL 编码后的相对路径与普通文件（拒绝符号链接/祖先符号链接/非法组件/非图片扩展名）。使用查询参数而不是带图片扩展名的路径，避免 CDN 把受鉴权缩略图按静态图片缓存后公开复用；旧 `/thumbnails/*path` 路由已移除。首次访问在 `spawn_blocking` 中解码原图，等比缩放至最长边 480px，透明图合成白底后以 JPEG 质量 75 编码，原子写入 `data/thumbnails/<relative>.jpg`；后续访问按缓存大于等于源修改时间判断复用，源更新后重建。响应带 `private, no-store`。
+- 缩略图：`GET /api/thumbnail?path=...` 需要 `ApiAuth`，校验 URL 编码后的相对路径与普通文件（拒绝符号链接/祖先符号链接/非法组件/非图片扩展名）。使用 `/api` 前缀和无图片扩展名的查询参数路径，避免 CDN 把受鉴权缩略图按静态图片缓存后公开复用；旧 `/thumbnail?path=...` 返回 `307` 到新路径，旧 `/thumbnails/*path` 路由已移除。首次访问在 `spawn_blocking` 中解码原图，等比缩放至最长边 480px，透明图合成白底后以 JPEG 质量 75 编码，原子写入 `data/thumbnails/<relative>.jpg`；后续访问按缓存大于等于源修改时间判断复用，源更新后重建。响应带 `private, no-store`。
 - 原图 WebP：`GET /uploads/*path` 保持公开。仅当 `Accept` 头显式包含 `image/webp` 且 q>0、源扩展名为 png/jpg/jpeg 时，在 `spawn_blocking` 中解码并以 libwebp 有损质量 80 编码（RGBA 源保留透明通道），原子写入 `data/webp/<relative>.webp`；`.webp` 源和 GIF 不转换，直接流式返回原文件。无显式 WebP / `*/*` / `q=0` 返回原始字节与原 `Content-Type`。所有原图响应均带 `Vary: Accept`；转换失败/缓存不可写时回退原图读取。
 - 缩略图与 WebP 生成共用 `Semaphore(2)` 限制并行转换数，转换与缓存读写不阻塞异步运行时。
 
@@ -74,7 +79,7 @@ HTTP 请求
 
 ## Web 管理界面与管理 API
 
-- 静态页面位于 `web/index.html`、`web/app.css`、`web/app.js`，通过 `include_str!` 编进二进制。静态响应统一带 `nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-cache` 和严格 CSP（只允许同源脚本/样式，图片允许同源及 data/blob）。
+- 静态页面位于 `web/index.html`、`web/app.css`、`web/app.js`，通过 `include_str!` 编进二进制。静态响应统一带 `nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-cache` 和严格 CSP（只允许同源脚本/样式，图片允许同源及 data/blob）；`index.html` 引用带 `?v=<version>` 的 CSS/JS 以绕过 CDN 旧资源缓存。
 - 页面首次打开显示账号密码登录表单（默认账号 `admin`、初始密码为空）；登录成功后服务端下发 `HttpOnly` + `SameSite=Strict` 会话 Cookie，非安全请求由前端附带 `X-CSRF-Token`。未完成首次改密的会话只能进入强制改密界面，服务端对业务接口返回 `403 password_change_required`；前端收到 `401` 回到登录面板。前端只用 `textContent`/DOM API 渲染路径，不把服务端字符串拼进 `innerHTML`，也不使用外部 CDN、字体或内联脚本/样式。
 - 管理界面使用服务端分页（默认每页 24，可选 48/96）：`GET /api/images?page=&page_size=&q=`，搜索输入 250ms 防抖并重置到第一页，分页按钮在首页/末页禁用；上传或删除后刷新列表并修正越界页码。卡片 `<img>` 懒加载 `thumbnail_uri`（`loading="lazy"`），加载失败时回退到 `/uploads/` 原图。每个列表项返回 `path`、`uri`、`thumbnail_uri`、`size`、`modified`（Unix 秒）。
 - `sanitize_upload_path` 用于校验相对路径：拒绝包含 `..`、NUL、空路径、绝对路径以及 `CurDir`/`ParentDir`/`RootDir`/`Prefix` 组件；路由层只剥离 axum 通配符自带的一个前导 `/` 后再校验。SQLite 对账、缩略图路由和删除也复用同一校验。
@@ -92,6 +97,7 @@ HTTP 请求
 
 - `/healthz` 返回 `{"status":"ok"}`，`/readyz` 返回 `{"status":"ready"}`，Compose healthcheck 使用 `/readyz`。
 - 日志使用 `env_logger`/stderr；上传失败错误只记录路径与错误原因，不记录 token。
+- 接口缓存分类：`/api/*` 为禁止共享缓存的动态/受保护 API（`private, no-store`）；`/uploads/*path` 为可 CDN 缓存的公开图片；`/healthz`、`/readyz` 为 `no-store` 运维探活；`/` 与 `/assets/*` 为源站 `no-cache` 的 Web 静态资源。CDN 配置规范见 `docs/cdn.md`。
 - 尚未实现 Prometheus `/metrics`、结构化 JSON 日志、请求 ID；这些作为后续可观测性改进项。
 
 ## 容器与部署设计
