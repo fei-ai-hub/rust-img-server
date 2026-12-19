@@ -211,6 +211,10 @@ def upload_png(client, width, height):
     data = response.json()
     expect(data.get("url") == "/i/" + data["id"], "v2 upload returns /i/{id} url")
     expect(
+        data.get("webp_url") == data["url"] + "/webp",
+        "v2 upload returns webp_url",
+    )
+    expect(
         data.get("thumbnail_url") == "/api/v2/images/" + data["id"] + "/thumbnail",
         "v2 upload returns thumbnail_url",
     )
@@ -602,6 +606,10 @@ def check_pagination_thumbnails_and_webp():
             "v2 image item includes extensionless url",
         )
         expect(
+            item.get("webp_url") == item["url"] + "/webp",
+            "v2 image item includes webp_url",
+        )
+        expect(
             item.get("thumbnail_url")
             == "/api/v2/images/" + item["id"] + "/thumbnail",
             "v2 image item includes thumbnail_url",
@@ -711,44 +719,36 @@ def check_pagination_thumbnails_and_webp():
     )
     expect_status(response, 404, "removed plural thumbnail route is 404")
 
-    # New public extensionless access negotiates WebP by Accept
-    response = client.request("GET", large_url)
-    expect_status(response, 200, "public /i without Accept")
-    expect(response.header("Content-Type") == "image/png", "/i default content type")
-    expect(response.body == large_raw, "/i default returns original bytes")
-    expect(response.header("Vary") == "Accept", "/i varies on Accept")
-    expect(
-        response.header("Cache-Control") == "public, max-age=31536000, immutable",
-        "/i cache headers",
-    )
-
-    response = client.request(
-        "GET", large_url, headers={"Accept": "image/webp"}
-    )
-    expect_status(response, 200, "public /i with Accept image/webp")
-    expect(response.header("Content-Type") == "image/webp", "/i returns webp")
-    expect(
-        response.body[:4] == b"RIFF" and response.body[8:12] == b"WEBP",
-        "/i webp bytes",
-    )
-    expect(response.header("Vary") == "Accept", "/i webp varies on Accept")
-
-    response = client.request(
-        "GET", large_url, headers={"Accept": "image/avif,image/webp,*/*;q=0.8"}
-    )
-    expect_status(response, 200, "browser style Accept on /i")
-    expect(response.header("Content-Type") == "image/webp", "/i browser webp")
-
-    for accept in ["*/*", "image/webp;q=0", "image/png,image/*;q=0.8"]:
-        response = client.request("GET", large_url, headers={"Accept": accept})
-        expect_status(response, 200, f"/i with Accept {accept}")
+    # New public URL distinguishes format by URL: /i/{id} is always original,
+    # /i/{id}/webp is the WebP variant; Accept header must not change output.
+    for accept in [None, "image/webp", "image/avif,image/webp,*/*;q=0.8", "*/*", "image/webp;q=0"]:
+        headers = {"Accept": accept} if accept else None
+        response = client.request("GET", large_url, headers=headers)
+        expect_status(response, 200, f"/i original with Accept {accept}")
         expect(
             response.header("Content-Type") == "image/png",
-            f"/i Accept {accept} keeps original png",
+            f"/i Accept {accept} stays original png",
         )
+        expect(response.header("Vary") == "", f"/i Accept {accept} has no Vary")
+        expect(response.body == large_raw, f"/i Accept {accept} original bytes")
         expect(
-            response.body == large_raw, f"/i Accept {accept} original bytes"
+            response.header("Cache-Control") == "public, max-age=31536000, immutable",
+            "/i cache headers",
         )
+
+    large_webp = large_url + "/webp"
+    response = client.request("GET", large_webp)
+    expect_status(response, 200, "public /i/{id}/webp")
+    expect(response.header("Content-Type") == "image/webp", "/i/webp content type")
+    expect(
+        response.body[:4] == b"RIFF" and response.body[8:12] == b"WEBP",
+        "/i/webp bytes",
+    )
+    expect(response.header("Vary") == "", "/i/webp has no Vary")
+    expect(
+        response.header("Cache-Control") == "public, max-age=31536000, immutable",
+        "/i/webp cache headers",
+    )
 
     # Legacy /uploads is original-only, even with Accept: image/webp
     response = client.request(
@@ -899,18 +899,20 @@ def check_restart_persistence(
         )
         expect_status(response, 200, "v2 thumbnail available after restart")
         response = session.request(
-            "GET", f"/i/{persisted_id}", headers={"Accept": "image/webp"}
+            "GET", f"/i/{persisted_id}/webp"
         )
-        expect_status(response, 200, "v2 /i webp after restart")
+        expect_status(response, 200, "v2 /i/webp after restart")
         expect(
             response.header("Content-Type") == "image/webp",
             "v2 webp cache survives restart",
         )
-        response = session.request("GET", f"/i/{persisted_id}")
+        response = session.request(
+            "GET", f"/i/{persisted_id}", headers={"Accept": "image/webp"}
+        )
         expect_status(response, 200, "v2 /i original after restart")
         expect(
             response.header("Content-Type") == "image/png",
-            "v2 original content type after restart",
+            "v2 /i original ignores Accept after restart",
         )
     finally:
         server.stop()
