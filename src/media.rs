@@ -763,13 +763,19 @@ impl MediaStore {
 
     pub(crate) fn remove_relative(&self, relative: &str) {
         if let Some(relative_path) = sanitize_upload_path(relative) {
-            if let Ok(conn) = self.db.lock() {
-                let _ = conn.execute(
-                    "DELETE FROM legacy_image_aliases
-                     WHERE image_id IN (SELECT id FROM images WHERE path = ?1)",
-                    params![relative],
-                );
-                let _ = conn.execute("DELETE FROM images WHERE path = ?1", params![relative]);
+            if let Ok(mut conn) = self.db.lock() {
+                let result = conn.transaction().and_then(|tx| {
+                    tx.execute(
+                        "DELETE FROM legacy_image_aliases
+                         WHERE image_id IN (SELECT id FROM images WHERE path = ?1)",
+                        params![relative],
+                    )?;
+                    tx.execute("DELETE FROM images WHERE path = ?1", params![relative])?;
+                    tx.commit()
+                });
+                if let Err(error) = result {
+                    eprintln!("failed to remove media index {}: {}", relative, error);
+                }
             }
             let _ = std::fs::remove_file(cache_file_path(&self.thumb_dir, &relative_path, "jpg"));
             let _ = std::fs::remove_file(cache_file_path(&self.webp_dir, &relative_path, "webp"));

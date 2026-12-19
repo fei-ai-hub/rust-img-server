@@ -412,7 +412,7 @@ pub(crate) fn normalize_legacy_path(input: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let path = if let Some((scheme, rest)) = trimmed.split_once("://") {
+    let raw_path = if let Some((scheme, rest)) = trimmed.split_once("://") {
         if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
             return None;
         }
@@ -420,14 +420,15 @@ pub(crate) fn normalize_legacy_path(input: &str) -> Option<String> {
         if slash == 0 {
             return None;
         }
-        rest[slash..]
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default()
-            .to_string()
+        rest[slash..].to_string()
+    } else if trimmed.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) {
+        return None;
     } else {
         trimmed.to_string()
     };
+    let path = raw_path.split(['?', '#']).next().unwrap_or_default();
     let relative = if let Some(rest) = path.strip_prefix("/uploads/") {
         rest
     } else if let Some(rest) = path.strip_prefix("uploads/") {
@@ -435,7 +436,7 @@ pub(crate) fn normalize_legacy_path(input: &str) -> Option<String> {
     } else if path.starts_with('/') {
         return None;
     } else {
-        path.as_str()
+        path
     };
     if relative.is_empty() {
         return None;
@@ -1357,6 +1358,7 @@ mod tests {
         for input in [
             canonical,
             "/uploads/img/2021/06/16/20210616171819.image",
+            "/uploads/img/2021/06/16/20210616171819.image?x=1",
             "uploads/img/2021/06/16/20210616171819.image",
             "https://pic.feilewu.cn/uploads/img/2021/06/16/20210616171819.image",
             "http://pic.feilewu.cn/uploads/img/2021/06/16/20210616171819.image?x=1",
@@ -1379,6 +1381,8 @@ mod tests {
             "img/../Cargo.toml",
             "img\0/foo.png",
             "ftp://pic.feilewu.cn/uploads/img/foo.png",
+            "https:/uploads/img/foo.png",
+            "https:uploads/img/foo.png",
             "https://pic.feilewu.cn/other/img/foo.png",
         ] {
             assert_eq!(normalize_legacy_path(invalid), None, "{invalid}");

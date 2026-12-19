@@ -16,7 +16,7 @@
 
 | 分类 | 路径 | 鉴权 | 源站 `Cache-Control` | CDN 建议 |
 | --- | --- | --- | --- | --- |
-| 管理 / 会话 / 图片操作 API（v2 + 旧版） | `GET/POST /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`；`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*` | Bearer token 或会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`） | `private, no-store` | **不缓存 / 绕过缓存** |
+| 管理 / 会话 / 图片操作 API（v2 + 旧版） | `GET/POST /api/v2/images`、`GET /api/v2/images/resolve`（临时旧路径解析）、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`；`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*` | Bearer token 或会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`） | `private, no-store` | **不缓存 / 绕过缓存** |
 | 旧版兼容别名 | `POST /upload`（同 `/api/upload`）；`GET /thumbnail?path=...`（`307` 跳转到 `/api/thumbnail?path=...`）；`GET /thumbnails/*path`（已移除，返回 `404`） | 同对应正式接口 | `no-store` | **不缓存 / 绕过缓存**；新接入只用 `/api/*` |
 | 公开图片统一入口（无后缀） | `GET /i/{id}` | 无 | `no-store`（`302` 重定向） | 不缓存；默认缓存策略不会缓存 302 |
 | 公开图片缓存目标（带后缀） | `GET /i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif` | 无 | `public, max-age=31536000, immutable`（无 `Vary`） | 按 URL 长缓存；无需请求头/自定义 Cache Key |
@@ -27,7 +27,7 @@
 ### 路径约定
 
 - **`/api/*`**：只放管理、鉴权、上传、缩略图等需要动态处理/鉴权的接口；不要把受保护接口放到根路径或其他可被静态规则命中的路径。
-- **`/api/v2/images`**：新的图片管理 API：`POST` 二进制上传（`Content-Type` 为图片类型，body ≤ 7 MiB）、`GET` 分页/搜索；`DELETE /api/v2/images/{id}` 删除；`GET /api/v2/images/{id}/thumbnail` 缩略图。全部位于 `/api/*` 下，禁止 CDN 缓存。
+- **`/api/v2/images`**：新的图片管理 API：`POST` 二进制上传（`Content-Type` 为图片类型，body ≤ 7 MiB）、`GET` 分页/搜索；`GET /api/v2/images/resolve?path=...` 为临时旧路径解析接口（仅查 SQLite，迁移后移除）；`DELETE /api/v2/images/{id}` 删除；`GET /api/v2/images/{id}/thumbnail` 缩略图。全部位于 `/api/*` 下，禁止 CDN 缓存。
 - **`/i/{id}`**：无扩展名统一入口，不缓存；查数据库并确认原文件存在后按源 MIME 与 `Accept` 返回 `302 Found` 到带后缀 URL，无 `Vary`：
   - PNG：接受 `image/webp`（`q > 0`）→ `.webp`，否则 `.png`
   - JPEG：接受 `image/webp` → `.webp`，否则 `.jpg`
