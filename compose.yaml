@@ -2,7 +2,7 @@ name: rust-img-server
 
 services:
   rust-img-server:
-    image: ghcr.io/fei-ai-hub/rust-img-server:v1.9.0
+    image: ghcr.io/fei-ai-hub/rust-img-server:v1.10.0
     container_name: rust-img-server
     restart: unless-stopped
     init: true
