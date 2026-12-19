@@ -1,5 +1,5 @@
 APP     := img-server
-VERSION ?= v1.7.0
+VERSION ?= v1.8.0
 CARGO   ?= cargo
 PYTHON  ?= python3
 COMPOSE  = docker compose -f compose.yaml -f compose.dev.yaml
