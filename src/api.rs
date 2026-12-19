@@ -1,3 +1,4 @@
+use crate::api_keys::*;
 use crate::auth::*;
 use crate::http::*;
 use crate::media::*;
@@ -10,7 +11,7 @@ use axum::{
     Router,
 };
 use hyper::{Body, Response, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tower::util::MapResponseLayer;
 
@@ -73,6 +74,77 @@ pub(crate) async fn legacy_thumbnail_redirect(RawQuery(query): RawQuery) -> Resp
     response
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateApiKeyReq {
+    pub(crate) name: String,
+    pub(crate) expires_in_days: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CreateApiKeyResp {
+    pub(crate) item: ApiKeyItem,
+    pub(crate) key: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ApiKeyListResp {
+    pub(crate) items: Vec<ApiKeyItem>,
+}
+
+pub(crate) async fn list_api_keys(
+    Extension(api_keys): Extension<ApiKeyStore>,
+    _session: AdminSession,
+) -> Response<Body> {
+    let items = api_keys.list(unix_now()).await;
+    json_response(StatusCode::OK, &ApiKeyListResp { items }, None)
+}
+
+pub(crate) async fn create_api_key(
+    Extension(api_keys): Extension<ApiKeyStore>,
+    _session: AdminSession,
+    SessionJson(req): SessionJson<CreateApiKeyReq>,
+) -> Response<Body> {
+    match api_keys
+        .create(&req.name, req.expires_in_days, unix_now())
+        .await
+    {
+        Ok(created) => json_response(
+            StatusCode::CREATED,
+            &CreateApiKeyResp {
+                item: created.item,
+                key: created.key,
+            },
+            None,
+        ),
+        Err(status) => empty_response(status),
+    }
+}
+
+pub(crate) async fn revoke_api_key(
+    Extension(api_keys): Extension<ApiKeyStore>,
+    _session: AdminSession,
+    Path(id): Path<String>,
+) -> Response<Body> {
+    match api_keys.revoke(&id, unix_now()).await {
+        Ok(Some(item)) => json_response(StatusCode::OK, &item, None),
+        Ok(None) => empty_response(StatusCode::NOT_FOUND),
+        Err(status) => empty_response(status),
+    }
+}
+
+pub(crate) async fn delete_api_key(
+    Extension(api_keys): Extension<ApiKeyStore>,
+    _session: AdminSession,
+    Path(id): Path<String>,
+) -> Response<Body> {
+    match api_keys.delete(&id).await {
+        Ok(true) => empty_response(StatusCode::NO_CONTENT),
+        Ok(false) => empty_response(StatusCode::NOT_FOUND),
+        Err(status) => empty_response(status),
+    }
+}
+
 pub(crate) fn api_router() -> Router {
     Router::new()
         .route("/images", get(list_images))
@@ -82,6 +154,9 @@ pub(crate) fn api_router() -> Router {
         .route("/v2/images", get(list_images_v2).post(upload_v2))
         .route("/v2/images/:id", delete(delete_image_v2))
         .route("/v2/images/:id/thumbnail", get(thumbnail_image_v2))
+        .route("/v2/api-keys", get(list_api_keys).post(create_api_key))
+        .route("/v2/api-keys/:id/revoke", post(revoke_api_key))
+        .route("/v2/api-keys/:id", delete(delete_api_key))
         .route(
             "/session",
             get(session_info).post(session_login).delete(session_logout),
@@ -562,6 +637,260 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(std::path::Path::new("Cargo.toml").exists());
         let _ = fs::remove_dir_all(std::path::Path::new("uploads").join(&dir_name)).await;
+    }
+
+    #[tokio::test]
+    async fn api_key_management_endpoints_crud_auth_and_csrf() {
+        let (api_keys, base) = temp_api_key_store().await;
+        let record = AuthRecord {
+            username: "admin".to_string(),
+            password_hash: Some(hash_password("newpass123").unwrap()),
+            must_change_password: false,
+        };
+        let auth_state = AuthState::new(base.join("auth.json"), record, false);
+        let app = app_with_api_keys("secret", auth_state, test_media_store(), api_keys.clone());
+
+        // unauthenticated and static Bearer cannot manage API keys
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/api-keys")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/api-keys")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let (status, cookie, info) = login_request(&app, "admin", "newpass123").await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = cookie.unwrap();
+        let csrf = info["csrf_token"].as_str().unwrap().to_string();
+
+        let list_request = || {
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/api-keys")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(list_request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+
+        // create requires CSRF
+        let body = serde_json::json!({"name": "ci", "expires_in_days": 90}).to_string();
+        let create_request = |with_csrf: bool| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/api/v2/api-keys")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json");
+            if with_csrf {
+                builder = builder.header(CSRF_HEADER, &csrf);
+            }
+            builder.body(Body::from(body.clone())).unwrap()
+        };
+        let response = app.clone().oneshot(create_request(false)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app.clone().oneshot(create_request(true)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+        let created: serde_json::Value =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
+        let key = created["key"].as_str().unwrap().to_string();
+        assert!(key.starts_with("ris_"));
+        let id = created["item"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["item"]["status"], "active");
+
+        let response = app.clone().oneshot(list_request()).await.unwrap();
+        let listed: serde_json::Value =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
+        assert_eq!(listed["items"][0]["id"], id);
+        assert!(listed["items"][0].get("key").is_none());
+        assert!(listed["items"][0].get("key_hash").is_none());
+
+        // use API key on business API, then see last_used_at in list
+        let request = Request::builder()
+            .method("GET")
+            .uri("/api/images")
+            .header(header::AUTHORIZATION, format!("Bearer {}", key))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app.clone().oneshot(list_request()).await.unwrap();
+        let listed: serde_json::Value =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
+        assert!(listed["items"][0]["last_used_at"].is_u64());
+
+        // invalid create bodies
+        for body in [
+            r#"{"name":"","expires_in_days":90}"#,
+            r#"{"name":"bad","expires_in_days":0}"#,
+            r#"{"name":"bad","expires_in_days":3651}"#,
+            r#"{"name":"bad","expires_in_days":7,"extra":1}"#,
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v2/api-keys")
+                        .header(header::COOKIE, &cookie)
+                        .header(CSRF_HEADER, &csrf)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "body {}", body);
+        }
+
+        // revoke requires CSRF; key then rejected; revoke is idempotent
+        let revoke_uri = format!("/api/v2/api-keys/{}/revoke", id);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&revoke_uri)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&revoke_uri)
+                    .header(header::COOKIE, &cookie)
+                    .header(CSRF_HEADER, &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let revoked: serde_json::Value =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
+        assert_eq!(revoked["status"], "revoked");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", key))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let delete_uri = format!("/api/v2/api-keys/{}", id);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(&delete_uri)
+                    .header(header::COOKIE, &cookie)
+                    .header(CSRF_HEADER, &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(&delete_uri)
+                    .header(header::COOKIE, &cookie)
+                    .header(CSRF_HEADER, &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/api-keys/missing/revoke")
+                    .header(header::COOKIE, &cookie)
+                    .header(CSRF_HEADER, &csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // must-change session cannot manage API keys
+        let must_change_state = test_auth_state();
+        let app2 = app_with_api_keys(
+            "secret",
+            must_change_state,
+            test_media_store(),
+            ApiKeyStore::empty_for_test(),
+        );
+        let (_, cookie, info) = login_request(&app2, "admin", "").await;
+        let response = app2
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/api-keys")
+                    .header(header::COOKIE, cookie.unwrap())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
+        assert_eq!(body["error"], "password_change_required");
+        assert!(!info["csrf_token"].as_str().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&base).await;
     }
 
     #[tokio::test]

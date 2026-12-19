@@ -1,4 +1,5 @@
 mod api;
+mod api_keys;
 mod auth;
 mod http;
 mod media;
@@ -15,6 +16,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use crate::api::{api_router, legacy_thumbnail_redirect};
+use crate::api_keys::{ApiKeyStore, API_KEYS_FILE_DEFAULT, API_KEYS_FILE_ENV};
 use crate::auth::{
     load_token, AuthState, TokenConfig, AUTH_FILE_DEFAULT, AUTH_FILE_ENV, COOKIE_SECURE_ENV,
 };
@@ -28,6 +30,7 @@ pub(crate) fn build_app(
     auth_state: AuthState,
     media_store: MediaStore,
     limiter: UploadLimiter,
+    api_keys: ApiKeyStore,
 ) -> Router {
     Router::new()
         .route("/", get(index_html))
@@ -44,6 +47,7 @@ pub(crate) fn build_app(
         .layer(AddExtensionLayer::new(auth_state))
         .layer(AddExtensionLayer::new(media_store))
         .layer(AddExtensionLayer::new(limiter))
+        .layer(AddExtensionLayer::new(api_keys))
 }
 
 #[tokio::main]
@@ -87,12 +91,23 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let api_keys_path = std::env::var(API_KEYS_FILE_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(API_KEYS_FILE_DEFAULT));
+    let api_keys = match ApiKeyStore::load(api_keys_path).await {
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("{}", error);
+            std::process::exit(1);
+        }
+    };
 
     let app = build_app(
         token,
         auth_state,
         media_store,
         UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+        api_keys,
     );
 
     let addr = SocketAddr::from(([0, 0, 0, 0], 3000));

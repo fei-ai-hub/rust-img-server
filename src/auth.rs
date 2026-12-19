@@ -1,3 +1,4 @@
+use crate::api_keys::{unix_now, ApiKeyStore};
 use crate::http::*;
 use crate::uploads::*;
 use argon2::{
@@ -489,7 +490,36 @@ where
     }
 }
 
-pub(crate) struct SessionJson<T>(T);
+pub(crate) struct AdminSession;
+
+#[async_trait]
+impl<B> FromRequest<B> for AdminSession
+where
+    B: Send,
+{
+    type Rejection = Response<Body>;
+
+    async fn from_request(req: &mut RequestParts<B>) -> Result<Self, Self::Rejection> {
+        if req
+            .headers()
+            .and_then(|headers| headers.get(header::AUTHORIZATION))
+            .is_some()
+        {
+            return Err(unauthorized_response());
+        }
+        let session = SessionAuth::from_request(req).await?;
+        if session.must_change_password {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                Some("password_change_required"),
+            ));
+        }
+        let _ = session;
+        Ok(Self)
+    }
+}
+
+pub(crate) struct SessionJson<T>(pub(crate) T);
 
 #[async_trait]
 impl<T> FromRequest<Body> for SessionJson<T>
@@ -759,13 +789,22 @@ where
             .and_then(|headers| headers.get(header::AUTHORIZATION))
             .and_then(|value| value.to_str().ok())
             .and_then(parse_bearer_token)
+            .map(str::to_string)
             .ok_or(Unauthorized)?;
 
         if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
-            Ok(UploadAuth)
-        } else {
-            Err(Unauthorized)
+            return Ok(UploadAuth);
         }
+        if let Some(store) = req
+            .extensions()
+            .and_then(|ext| ext.get::<ApiKeyStore>())
+            .cloned()
+        {
+            if store.authenticate(&provided, unix_now()).await.is_some() {
+                return Ok(UploadAuth);
+            }
+        }
+        Err(Unauthorized)
     }
 }
 
@@ -1294,6 +1333,65 @@ mod tests {
             tracker.check("admin", base + std::time::Duration::from_secs(62)),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn api_key_bearer_authenticates_like_static_token() {
+        let (api_keys, base) = temp_api_key_store().await;
+        let created = api_keys
+            .create("api-test", Some(90), unix_now())
+            .await
+            .unwrap();
+        let app = app_with_api_keys(
+            "secret",
+            test_auth_state(),
+            test_media_store(),
+            api_keys.clone(),
+        );
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/api/images")
+            .header(header::AUTHORIZATION, format!("Bearer {}", created.key))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed = api_keys.list(unix_now()).await;
+        assert!(listed[0].last_used_at.is_some());
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/api/images")
+            .header(header::AUTHORIZATION, "Bearer ris_invalid")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+            "Bearer"
+        );
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/api/images")
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        api_keys.revoke(&created.item.id, unix_now()).await.unwrap();
+        let request = Request::builder()
+            .method("GET")
+            .uri("/api/images")
+            .header(header::AUTHORIZATION, format!("Bearer {}", created.key))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let _ = fs::remove_dir_all(&base).await;
     }
 
     #[tokio::test]

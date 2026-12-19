@@ -1,14 +1,13 @@
 pub(crate) use crate::api::*;
+pub(crate) use crate::api_keys::*;
 pub(crate) use crate::auth::*;
-pub(crate) use crate::http::*;
 pub(crate) use crate::media::*;
 pub(crate) use crate::public_images::*;
 pub(crate) use crate::uploads::*;
 pub(crate) use axum::{
     extract::{FromRequest, RequestParts},
     http::{header, Request},
-    routing::{get, post},
-    AddExtensionLayer, Router,
+    Router,
 };
 pub(crate) use hyper::{Body, Response, StatusCode};
 pub(crate) use image::codecs::jpeg::JpegEncoder;
@@ -70,23 +69,50 @@ pub(crate) fn app_with_token_limiter_auth_media(
     auth_state: AuthState,
     media_store: MediaStore,
 ) -> Router {
-    Router::new()
-        .route("/", get(index_html))
-        .route("/assets/app.css", get(app_css))
-        .route("/assets/app.js", get(app_js))
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/upload", post(upload))
-        .route("/thumbnail", get(legacy_thumbnail_redirect))
-        .route("/uploads/*path", get(serve_image))
-        .route("/i/*id", get(serve_public_image))
-        .nest("/api", api_router())
-        .layer(AddExtensionLayer::new(TokenConfig(Arc::new(
-            token.to_string(),
-        ))))
-        .layer(AddExtensionLayer::new(limiter))
-        .layer(AddExtensionLayer::new(auth_state))
-        .layer(AddExtensionLayer::new(media_store))
+    app_with_token_limiter_auth_media_and_api_keys(
+        token,
+        limiter,
+        auth_state,
+        media_store,
+        ApiKeyStore::empty_for_test(),
+    )
+}
+
+pub(crate) fn app_with_token_limiter_auth_media_and_api_keys(
+    token: &str,
+    limiter: UploadLimiter,
+    auth_state: AuthState,
+    media_store: MediaStore,
+    api_keys: ApiKeyStore,
+) -> Router {
+    crate::build_app(
+        TokenConfig(Arc::new(token.to_string())),
+        auth_state,
+        media_store,
+        limiter,
+        api_keys,
+    )
+}
+
+pub(crate) fn app_with_api_keys(
+    token: &str,
+    auth_state: AuthState,
+    media_store: MediaStore,
+    api_keys: ApiKeyStore,
+) -> Router {
+    app_with_token_limiter_auth_media_and_api_keys(
+        token,
+        UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+        auth_state,
+        media_store,
+        api_keys,
+    )
+}
+
+pub(crate) async fn temp_api_key_store() -> (ApiKeyStore, PathBuf) {
+    let base = std::env::temp_dir().join(format!("img-api-keys-test-{}", Uuid::new_v4()));
+    let store = ApiKeyStore::load(base.join("api_keys.json")).await.unwrap();
+    (store, base)
 }
 
 pub(crate) fn upload_request(body: &'static str) -> Request<Body> {
