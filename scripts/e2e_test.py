@@ -491,6 +491,10 @@ def check_legacy_cookie_compatibility_and_images(client, csrf):
     expect_status(response, 200, "read legacy uploaded image")
     expect(response.header("Content-Type") == "image/png", "image content type")
     expect(response.header("X-Content-Type-Options") == "nosniff", "image nosniff")
+    expect(
+        response.header("Cache-Control") == "public, max-age=86400, immutable",
+        "legacy /uploads cache headers",
+    )
 
     response = client.request("GET", "/api/images")
     expect_status(response, 200, "Cookie session image list")
@@ -513,7 +517,7 @@ def check_legacy_cookie_compatibility_and_images(client, csrf):
     expect_status(response, 200, "legacy upload accessible via /i/{id}.png")
     expect(response.header("Content-Type") == "image/png", "/i legacy content type")
     expect(
-        response.header("Cache-Control") == "public, max-age=31536000, immutable",
+        response.header("Cache-Control") == "public, max-age=86400, immutable",
         "/i png cache headers",
     )
     expect(response.header("Vary") == "", "/i png has no Vary")
@@ -776,7 +780,7 @@ def check_pagination_thumbnails_and_webp(api_key):
         "/i/webp bytes",
     )
     expect(
-        response.header("Cache-Control") == "public, max-age=31536000, immutable",
+        response.header("Cache-Control") == "public, max-age=86400, immutable",
         "/i/webp cache headers",
     )
     expect(response.header("Vary") == "", "/i/webp has no Vary")
@@ -792,7 +796,7 @@ def check_pagination_thumbnails_and_webp(api_key):
     expect(response.header("Content-Type") == "image/png", "/i/png content type")
     expect(response.body == large_raw, "/i/png original bytes")
     expect(
-        response.header("Cache-Control") == "public, max-age=31536000, immutable",
+        response.header("Cache-Control") == "public, max-age=86400, immutable",
         "/i/png cache headers",
     )
     expect(response.header("Vary") == "", "/i/png has no Vary")
@@ -811,6 +815,10 @@ def check_pagination_thumbnails_and_webp(api_key):
         "legacy /uploads stays original type",
     )
     expect(response.header("Vary") == "", "legacy /uploads has no Vary")
+    expect(
+        response.header("Cache-Control") == "public, max-age=86400, immutable",
+        "legacy /uploads cache headers",
+    )
     expect(response.body == large_raw, "legacy /uploads original bytes")
 
     # Cookie-authenticated v2 upload/delete require CSRF

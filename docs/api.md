@@ -9,8 +9,8 @@
 | 管理/会话/上传/缩略图/API Key API（v2 + 旧版） | `/api/*`（`/api/v2/images*`、`/api/v2/api-keys*`、`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*`） | `private, no-store` | **不缓存 / 绕过缓存** |
 | 兼容别名 | `POST /upload`（同 `/api/upload`）；`GET /thumbnail?path=...`（`307` 到 `/api/thumbnail?path=...`）；`/thumbnails/*path`（`404`） | `no-store` | 不缓存 |
 | 公开图片统一入口（无后缀） | `GET /i/{id}`（`302` 重定向到带后缀 URL） | `no-store`（无 `Vary`） | 不缓存 |
-| 公开图片缓存目标（带后缀） | `GET /i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif` | `public, max-age=31536000, immutable`（无 `Vary`） | 可长缓存；无需请求头缓存键 |
-| 旧公开图片（迁移期） | `GET /uploads/*path` | `public, max-age=31536000, immutable`；固定原图、无 `Vary` | 可长缓存，迁移完成后移除 |
+| 公开图片缓存目标（带后缀） | `GET /i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif` | `public, max-age=86400, immutable`（无 `Vary`） | 缓存 1 天（86400 秒）；无需请求头缓存键 |
+| 旧公开图片（迁移期） | `GET /uploads/*path` | `public, max-age=86400, immutable`；固定原图、无 `Vary` | 缓存 1 天（86400 秒），迁移完成后移除 |
 | Web 静态资源 | `/`、`/assets/app.css`、`/assets/app.js` | `no-cache` | `/` 遵循源站或部署后清理；`/assets/*` 按含 `?v=` 完整 URL 缓存 |
 | 健康检查 | `/healthz`、`/readyz` | `no-store` | 不缓存 |
 
@@ -276,7 +276,7 @@ Content-Type: application/json
 
 公开接口，无需鉴权。`id` 为 32 位 hex 图片 ID，`ext` 仅支持小写 `webp`、`png`、`jpg`、`jpeg`、`gif`，且 ID 与后缀之间只允许一个点；非法路径、未知后缀或格式不匹配返回 `404`。
 
-成功响应 `200 OK` 统一带：实际 `Content-Type`、`Content-Length`、`X-Content-Type-Options: nosniff`、`Cache-Control: public, max-age=31536000, immutable`，不带 `Vary`。
+成功响应 `200 OK` 统一带：实际 `Content-Type`、`Content-Length`、`X-Content-Type-Options: nosniff`、`Cache-Control: public, max-age=86400, immutable`（公开缓存 1 天），不带 `Vary`。
 
 - `.webp`：
   - 源图为 `image/png`/`image/jpeg`：懒生成并缓存 WebP（质量 80，保留透明，缓存 `data/webp/`），成功返回 `image/webp`；转换/缓存写入失败回退原始文件字节与原 MIME
@@ -292,7 +292,7 @@ Content-Type: application/json
 
 公开接口，无需鉴权；`path` 相对于服务端 `uploads/` 目录。**旧接口已降级为只返回原图字节**：不做 WebP 转换、不发送 `Vary: Accept`；`Content-Type` 按扩展名映射（`png`→`image/png`、`webp`→`image/webp`、`jpg`/`jpeg`→`image/jpeg`、`gif`→`image/gif`）。
 
-响应带 `Content-Length`、`X-Content-Type-Options: nosniff`、`Cache-Control: public, max-age=31536000, immutable`。路径包含 `..` 或非法组件、文件不存在/非普通文件返回 `404`（`text/plain; charset=utf-8`，带 `nosniff`）。
+响应带 `Content-Length`、`X-Content-Type-Options: nosniff`、`Cache-Control: public, max-age=86400, immutable`（公开缓存 1 天）。路径包含 `..` 或非法组件、文件不存在/非普通文件返回 `404`（`text/plain; charset=utf-8`，带 `nosniff`）。
 
 旧 `/uploads/*path` 在迁移完成后移除；新链接统一使用 `/i/{id}`。
 

@@ -12,14 +12,14 @@ description: Review checklist for rust-img-server changes — auth boundary, pat
 - `POST /api/v2/images`、`GET /api/v2/images*`、`DELETE /api/v2/images/{id}`、临时解析接口与 v2 缩略图是否仍由 `ApiAuth`（有效 API Key Bearer 或管理员会话 Cookie）保护？新增写接口是否也挂在 `/api/*` 并鉴权？
 - 旧接口 `POST /api/upload`（及 `/upload` 别名）、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail` 是否只接受管理员会话 Cookie，并拒绝 `Authorization`/API Key Bearer（返回 401）？
 - 日志、错误响应、返回体里不得出现完整 API Key、Key 哈希、会话 ID 或 CSRF token。
-- `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/healthz`、`/readyz` 设计上公开，不要误加鉴权；但也别把敏感文件放进 `uploads/`。所有 `/api/*` 响应必须带 `Cache-Control: private, no-store`，`/healthz`/`/readyz` 带 `no-store`；CDN 必须绕过 `/api/*`（见 `docs/cdn.md`）。`/i/{id}` 返回 `302 + no-store`（无 `Vary`），`/i/{id}.{ext}` 返回 `200 + immutable`（无 `Vary`），旧 `/uploads/*path` 迁移期固定原图且无 `Vary`。
+- `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/healthz`、`/readyz` 设计上公开，不要误加鉴权；但也别把敏感文件放进 `uploads/`。所有 `/api/*` 响应必须带 `Cache-Control: private, no-store`，`/healthz`/`/readyz` 带 `no-store`；CDN 必须绕过 `/api/*`（见 `docs/cdn.md`）。`/i/{id}` 返回 `302 + no-store`（无 `Vary`），`/i/{id}.{ext}` 返回 `200 + public, max-age=86400, immutable`（1 天、无 `Vary`），旧 `/uploads/*path` 迁移期固定原图（同缓存头、无 `Vary`）。
 - 启动是否已完全移除静态 token 环境变量/文件依赖？API Key 是否只用于 v2 接口且不能管理 API Key/访问旧接口？
 - API Key：只存 SHA-256 哈希与前缀，创建响应和前端一次性显示外不得出现完整 Key/哈希；过期/撤销/无效 Key 返回 401 + `WWW-Authenticate: Bearer`；`/api/v2/api-keys*` 是否只接受管理员会话 Cookie + CSRF、拒绝 Bearer/未改密会话？最近使用时间是否只在成功鉴权后更新并按 60 秒节流？`data/api_keys.json` 是否 `0600`、损坏启动失败？
 
 ## 2. 路径与文件
 
 - `serve_image` 用 `path.contains("..")` 拦截穿越，并额外按 `Path::components()` 拒绝根路径/盘符；axum 0.3 会解码 `%2e%2e`，已有测试覆盖。仍不处理 symlink；如需更严可 canonicalize 后校验前缀。
-- 读取响应已按扩展名设置 `Content-Type` 与 `X-Content-Type-Options: nosniff`，流式返回并带长缓存；新增图片类型时同步 `content_type_for`。
+- 读取响应已按扩展名设置 `Content-Type` 与 `X-Content-Type-Options: nosniff`，流式返回并带 1 天公开缓存头（`public, max-age=86400, immutable`）；新增图片类型时同步 `content_type_for`。
 
 ## 3. panic 与错误映射
 

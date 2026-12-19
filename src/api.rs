@@ -1195,7 +1195,7 @@ mod tests {
         );
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=31536000, immutable"
+            "public, max-age=86400, immutable"
         );
         assert!(response.headers().get("vary").is_none());
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();

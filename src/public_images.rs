@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 
+pub(crate) const PUBLIC_IMAGE_CACHE_CONTROL: &str = "public, max-age=86400, immutable";
+
 pub(crate) fn content_type_for(path: &str) -> &'static str {
     let extension = std::path::Path::new(path)
         .extension()
@@ -179,7 +181,7 @@ pub(crate) async fn stream_original_file(
     );
     response.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
+        HeaderValue::from_static(PUBLIC_IMAGE_CACHE_CONTROL),
     );
     response
 }
@@ -267,7 +269,7 @@ pub(crate) fn webp_bytes_response(bytes: Vec<u8>) -> Response<Body> {
     );
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
+        HeaderValue::from_static(PUBLIC_IMAGE_CACHE_CONTROL),
     );
     response
 }
@@ -614,6 +616,10 @@ mod tests {
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/png"
         );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=86400, immutable"
+        );
         assert!(response.headers().get("vary").is_none());
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[..], original.as_slice());
@@ -684,7 +690,7 @@ mod tests {
         );
         assert!(response.headers().get("vary").is_none());
 
-        // 带后缀：PNG 原图与 WebP 输出均长期缓存且无 Vary
+        // 带后缀：PNG 原图与 WebP 输出均缓存 1 天且无 Vary
         let webp_uri = format!("/i/{}.webp", media_id);
         let response = get_with_accept(&app, &webp_uri, None).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -694,7 +700,7 @@ mod tests {
         );
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=31536000, immutable"
+            "public, max-age=86400, immutable"
         );
         assert!(response.headers().get("vary").is_none());
         let content_length = response
@@ -721,7 +727,7 @@ mod tests {
         );
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=31536000, immutable"
+            "public, max-age=86400, immutable"
         );
         assert!(response.headers().get("vary").is_none());
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
@@ -855,7 +861,7 @@ mod tests {
         );
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=31536000, immutable"
+            "public, max-age=86400, immutable"
         );
         assert!(response.headers().get("vary").is_none());
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
@@ -880,7 +886,7 @@ mod tests {
         );
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=31536000, immutable"
+            "public, max-age=86400, immutable"
         );
         assert!(response.headers().get("vary").is_none());
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
@@ -914,7 +920,7 @@ mod tests {
             );
             assert_eq!(
                 response.headers().get(header::CACHE_CONTROL).unwrap(),
-                "public, max-age=31536000, immutable"
+                "public, max-age=86400, immutable"
             );
             assert!(response.headers().get("vary").is_none());
             let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
@@ -984,7 +990,7 @@ mod tests {
         );
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
-            "public, max-age=31536000, immutable"
+            "public, max-age=86400, immutable"
         );
         assert!(response.headers().get("vary").is_none());
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();

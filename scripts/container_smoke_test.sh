@@ -127,6 +127,13 @@ code=$(curl -s -D "$headers_file" -o /dev/null -w '%{http_code}' "$base/uploads/
 [ "$code" = "200" ] || fail "expected 200 reading uploaded image, got $code"
 grep -qi '^content-type: image/png' "$headers_file" || fail "missing image/png content-type"
 grep -qi '^x-content-type-options: nosniff' "$headers_file" || fail "missing nosniff header"
+grep -qi '^cache-control: public, max-age=86400, immutable' "$headers_file" || fail "legacy upload missing public 1-day cache header"
+
+code=$(curl -s -D "$headers_file" -o /dev/null -w '%{http_code}' "$base/i/$uploaded_id.png")
+[ "$code" = "200" ] || fail "expected 200 reading /i/{id}.png, got $code"
+grep -qi '^content-type: image/png' "$headers_file" || fail "/i/{id}.png missing image/png content-type"
+grep -qi '^cache-control: public, max-age=86400, immutable' "$headers_file" || fail "/i/{id}.png missing public 1-day cache header"
+grep -qi '^x-content-type-options: nosniff' "$headers_file" || fail "/i/{id}.png missing nosniff header"
 
 code=$(curl -s -o /dev/null -w '%{http_code}' \
   -H "Authorization: Bearer $api_key" \

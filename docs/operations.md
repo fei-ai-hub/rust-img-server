@@ -118,18 +118,18 @@ docker compose start rust-img-server
 | --- | --- | --- | --- |
 | 管理/鉴权/上传/缩略图 API（含 v2） | `/api/*` | `private, no-store` | **不缓存 / 绕过缓存** |
 | 公开图片入口（无后缀） | `/i/{id}` | `no-store`（`302` 到带后缀 URL，无 `Vary`） | 不缓存 |
-| 公开图片缓存目标（带后缀） | `/i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif` | `public, max-age=31536000, immutable`（无 `Vary`） | 可长缓存；`/i/*` 无需新增规则（免费版可用） |
-| 旧公开图片（迁移期） | `/uploads/*path` | `public, max-age=31536000, immutable`（固定原图，无 `Vary`） | 可长缓存，迁移后移除 |
+| 公开图片缓存目标（带后缀） | `/i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif` | `public, max-age=86400, immutable`（无 `Vary`） | 缓存 1 天；`/i/*` 无需新增规则（免费版可用） |
+| 旧公开图片（迁移期） | `/uploads/*path` | `public, max-age=86400, immutable`（固定原图，无 `Vary`） | 缓存 1 天，迁移后移除 |
 | Web 静态资源 | `/`、`/assets/*` | `no-cache` | `/assets/*` 按含 `?v=` 的完整 URL 缓存；`/` 遵循源站或部署后清理 |
 | 健康检查 | `/healthz`、`/readyz` | `no-store` | 不缓存 |
 
 - **关键要求**：使用 CDN 时必须关闭源站 Nginx/OpenResty 反向代理缓存（`proxy_cache off`），只保留 CDN 一层缓存；Nginx 只做转发，不要额外添加/覆盖 `Cache-Control` 头。两层缓存并存会导致 CDN 清缓存无效、已鉴权响应被 Nginx 缓存后泄露、旧版本输出缓存串用。
-- **本方案不需要为 `/i/*` 新增 EdgeOne 规则**：EdgeOne 默认缓存策略只对 `200/206` 应用缓存规则、`302` 等状态码不缓存，且识别 `Cache-Control: no-store`/`max-age`；即使站点已有“忽略源站 `Cache-Control`、强制缓存 200 GET”规则（当前生产域名即如此），`302` 也不会缓存，`/i/{id}.{ext}` 的 `200 + immutable` 按 URL 缓存，WebP 通过 `302 → /i/{id}.webp` 走 CDN。前提是没有覆盖 `/i/*` 的不缓存/强制缓存规则；**现有 `/api/*`、`/thumbnail` 不缓存规则必须继续保留**，不能依赖源站 `private, no-store` 去对抗强制缓存 200 规则，否则已鉴权响应可能被边缘缓存并泄露给未鉴权访问。EdgeOne 免费版可用（按 URL 缓存，不依赖请求头 Cache Key）。
+- **本方案不需要为 `/i/*` 新增 EdgeOne 规则**：EdgeOne 默认缓存策略只对 `200/206` 应用缓存规则、`302` 等状态码不缓存，且识别 `Cache-Control: no-store`/`max-age`；即使站点已有“忽略源站 `Cache-Control`、强制缓存 200 GET”规则（当前生产域名即如此），`302` 也不会缓存，`/i/{id}.{ext}` 的 `200 + public, max-age=86400, immutable` 按 URL 缓存 1 天，WebP 通过 `302 → /i/{id}.webp` 走 CDN。若忽略源站的强制缓存 200 规则未跟随源站 TTL，必须把图片规则的缓存时间设为 1 天或恢复遵循源站响应头，否则实际 TTL 仍由规则决定。前提是没有覆盖 `/i/*` 的不缓存/强制缓存规则；**现有 `/api/*`、`/thumbnail` 不缓存规则必须继续保留**，不能依赖源站 `private, no-store` 去对抗强制缓存 200 规则，否则已鉴权响应可能被边缘缓存并泄露给未鉴权访问。EdgeOne 免费版可用（按 URL 缓存，不依赖请求头 Cache Key）。
 - 排查时注意区分：`EO-Cache-Status` 是 EdgeOne 缓存状态，`X-Cache` 往往来自 Nginx/OpenResty 反代缓存；`EO-Cache-Status: MISS` 同时出现 `X-Cache: HIT` 基本可确定存在上游反代缓存。
 - EdgeOne 推荐规则、旧路径迁移和自检命令见 [docs/cdn.md](cdn.md)；每次发布后确认 `/` 已刷新到新的 `?v=` 静态资源版本。
 - 升级到 v2 版本时启动会对现有 `data/images.db` 自动执行增量列迁移/回填（`id`/`mime`/宽高）并创建临时表 `legacy_image_aliases`（仅服务临时旧路径解析接口），升级前仍按流程备份 `uploads` 与 `data`；旧 `/uploads/*path` 在迁移期只返回原图字节，旧接口和临时解析接口/别名表需等业务迁移完成后再移除。
 - 移除静态 token 的版本升级后，不再读取 token 环境变量；请从 `compose.yaml`/`.env` 删除旧 token 配置，并将仍使用静态 token 的客户端迁移为 API Key + v2 接口。旧管理接口只接受管理员会话 Cookie，API Key 访问会返回 `401`；已有 `data/api_keys.json` 中的 API Key 保持有效。
-- **升级后清理 CDN `/i/*` 旧缓存并确认规则**：旧版 `/i/{id}` 可能已缓存 `200` 响应（含旧的按 `Accept` 协商内容或原图）；部署后必须清一次 `/i/*` 缓存，移除旧的 `/i/*` 缓存规则，确认 `/i/{id}` 返回 `302 + no-store`、`/i/{id}.{ext}` 返回 `200 + immutable` 并由 CDN 缓存；同时确认 `/api/*` 与 `/thumbnail` 不缓存规则仍生效。
+- **升级后清理 CDN `/i/*` 旧缓存并确认规则**：旧版 `/i/{id}` 可能已缓存 `200` 响应（含旧的按 `Accept` 协商内容或原图），旧图片响应可能按 1 年 TTL 缓存；部署后必须清一次 `/i/*` 缓存（必要时含 `/uploads/*`），移除或修正旧的 `/i/*` 缓存规则，确认 `/i/{id}` 返回 `302 + no-store`、`/i/{id}.{ext}` 返回 `200 + public, max-age=86400, immutable` 并由 CDN 缓存 1 天；同时确认 `/api/*` 与 `/thumbnail` 不缓存规则仍生效，忽略源站的强制缓存 200 规则已把图片 TTL 设为 1 天或恢复遵循源站。
 
 ## 8. 健康检查与排障
 

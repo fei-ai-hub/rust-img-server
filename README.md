@@ -38,13 +38,13 @@
 
 - **使用 CDN 时必须关闭源站 Nginx/OpenResty 反向代理缓存（`proxy_cache off`）**，只保留 CDN 一层缓存；Nginx 仅做转发，不额外注入/覆盖 `Cache-Control`。
 - 所有动态/受保护管理 API 统一在 **`/api/*`** 下，源站响应强制 `Cache-Control: private, no-store`；使用 CDN 时必须对 `/api/*` 配置**不缓存/绕过缓存**。
-- 新公开入口 `GET /i/{id}`（无扩展名）返回 `302` + `Cache-Control: no-store`，不缓存；带后缀的 `/i/{id}.{ext}` 返回 `200` + `public, max-age=31536000, immutable`，无 `Vary`，CDN 按 URL 直接长缓存。**`/i/*` 无需新增 EdgeOne 规则**（免费版可用），默认策略或现有强制缓存 200 规则下 `302` 都不缓存、带后缀图片走 CDN（含 WebP）；但若站点有“忽略源站 Cache-Control 强制缓存 200”的规则（当前生产域名有），必须保留 `/api/*`、`/thumbnail` 不缓存规则。
-- 升级后若旧版 `/i/{id}` 缓存过 `200` 响应，需清理一次 CDN `/i/*` 缓存并移除旧的 `/i/*` 覆盖规则，避免 `immutable` 旧响应继续命中。
-- 旧 `GET /uploads/*path` 迁移期保留并固定返回原图字节（不协商 WebP、无 `Vary`），迁移完成后移除。
+- 新公开入口 `GET /i/{id}`（无扩展名）返回 `302` + `Cache-Control: no-store`，不缓存；带后缀的 `/i/{id}.{ext}` 返回 `200` + `public, max-age=86400, immutable`（1 天），无 `Vary`，CDN 按 URL 缓存 1 天。**`/i/*` 无需新增 EdgeOne 规则**（免费版可用），默认策略或现有强制缓存 200 规则下 `302` 都不缓存、带后缀图片走 CDN（含 WebP）；但若站点有“忽略源站 Cache-Control 强制缓存 200”的规则（当前生产域名有），必须保留 `/api/*`、`/thumbnail` 不缓存规则，并将该规则的图片缓存时间设为 1 天或恢复遵循源站 `Cache-Control`，否则实际缓存时长仍由规则决定。
+- 升级后若旧版 `/i/{id}` 或旧 1 年缓存已存在，需清理一次 CDN `/i/*` 缓存（必要时含 `/uploads/*`），并移除/修正旧的 `/i/*` 覆盖规则，避免旧 1 年响应继续命中。
+- 旧 `GET /uploads/*path` 迁移期保留并固定返回原图字节（同 1 天公开缓存、不协商 WebP、无 `Vary`），迁移完成后移除。
 - `/healthz`、`/readyz` 响应 `no-store`；`/` 与 `/assets/*` 源站为 `no-cache`，其中静态资源使用 `?v=<version>` 版本化查询参数。
 - 完整分类表、EdgeOne 推荐规则与自检命令见 [docs/cdn.md](docs/cdn.md)。
 
-新公开访问 `GET /i/{id}` 不带扩展名：服务端按源图格式与 `Accept` 返回 `302` 到带后缀 URL，无 `Vary`、`Cache-Control: no-store`。PNG/JPEG 源图在客户端显式接受 `image/webp`（q>0）时跳 `/i/{id}.webp`，否则跳 `/i/{id}.png` 或 `.jpg`；已有 WebP 跳 `.webp`；GIF 跳 `.gif`。带后缀 URL 严格返回对应格式：`.webp` 懒生成并缓存 WebP（质量 80、保留透明，转换失败回退原图与原 MIME），已有 WebP 原样返回，GIF `.webp` 返回 `406`，`.png`/`.jpg`/`.jpeg`/`.gif` 仅源格式匹配时返回原图（不匹配 `404`），成功响应无 `Vary`、公开长缓存。旧 `GET /uploads/*path` 迁移期保留但降级为只返回原图字节（无 `Vary`）。
+新公开访问 `GET /i/{id}` 不带扩展名：服务端按源图格式与 `Accept` 返回 `302` 到带后缀 URL，无 `Vary`、`Cache-Control: no-store`。PNG/JPEG 源图在客户端显式接受 `image/webp`（q>0）时跳 `/i/{id}.webp`，否则跳 `/i/{id}.png` 或 `.jpg`；已有 WebP 跳 `.webp`；GIF 跳 `.gif`。带后缀 URL 严格返回对应格式：`.webp` 懒生成并缓存 WebP（质量 80、保留透明，转换失败回退原图与原 MIME），已有 WebP 原样返回，GIF `.webp` 返回 `406`，`.png`/`.jpg`/`.jpeg`/`.gif` 仅源格式匹配时返回原图（不匹配 `404`），成功响应无 `Vary`、公开缓存 1 天（`public, max-age=86400, immutable`）。旧 `GET /uploads/*path` 迁移期保留但降级为只返回原图字节（同 1 天公开缓存、无 `Vary`）。
 
 > 上传接口只限制请求大小和并发；per-IP 速率限制、磁盘配额和请求总超时建议放在 TLS 反向代理层配置。公网部署不要把 3000 端口直接暴露到公网。
 
