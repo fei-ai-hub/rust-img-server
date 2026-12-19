@@ -4,8 +4,8 @@
 Covers health checks, embedded web UI/static assets, account login/forced password
 change/session/CSRF/logout flows, Bearer UPLOAD_TOKEN compatibility, legacy and v2
 upload/list/delete behavior, SQLite pagination/search, server-side thumbnails,
-extensionless /i/{id} access with WebP negotiation, persistence across restart,
-login rate limiting and fail-fast startup on a corrupted auth state file.
+extensionless /i/{id} redirects to cached suffixed URLs, persistence across
+restart, login rate limiting and fail-fast startup on a corrupted auth state file.
 """
 
 import argparse
@@ -339,6 +339,10 @@ def check_unauthenticated_api():
     expect_status(response, 401, "unauthenticated v2 upload")
     response = client.request("GET", "/i/0123456789abcdef0123456789abcdef")
     expect_status(response, 404, "unknown public /i id returns 404")
+    response = client.request(
+        "GET", "/i/0123456789abcdef0123456789abcdef.webp"
+    )
+    expect_status(response, 404, "unknown public suffixed /i id returns 404")
 
 
 def check_login_and_forced_change():
@@ -469,8 +473,36 @@ def check_bearer_compatibility_and_images(client, csrf):
     expect(bool(legacy_id), "legacy list exposes id mapping")
     expect(legacy_item.get("url") == f"/i/{legacy_id}", "legacy list exposes /i url")
     response = bearer_client.request("GET", f"/i/{legacy_id}")
-    expect_status(response, 200, "legacy upload accessible via /i/{id}")
+    expect_status(response, 302, "legacy default /i redirects to .png")
+    expect(
+        response.header("Location") == f"/i/{legacy_id}.png",
+        "/i legacy default redirect target",
+    )
+    expect(response.header("Cache-Control") == "no-store", "/i redirect no-store")
+    expect(response.header("Vary") == "", "/i redirect has no Vary")
+    response = bearer_client.request("GET", f"/i/{legacy_id}.png")
+    expect_status(response, 200, "legacy upload accessible via /i/{id}.png")
     expect(response.header("Content-Type") == "image/png", "/i legacy content type")
+    expect(
+        response.header("Cache-Control") == "public, max-age=31536000, immutable",
+        "/i png cache headers",
+    )
+    expect(response.header("Vary") == "", "/i png has no Vary")
+    response = bearer_client.request(
+        "GET", f"/i/{legacy_id}", headers={"Accept": "image/webp"}
+    )
+    expect_status(response, 302, "legacy /i with Accept webp redirects")
+    expect(
+        response.header("Location") == f"/i/{legacy_id}.webp",
+        "/i legacy webp redirect target",
+    )
+    response = bearer_client.request("GET", f"/i/{legacy_id}.webp")
+    expect_status(response, 200, "legacy undecodable png webp falls back")
+    expect(
+        response.header("Content-Type") == "image/png",
+        "legacy webp fallback keeps original MIME",
+    )
+    expect(response.header("Vary") == "", "/i webp fallback has no Vary")
     response = bearer_client.request(
         "GET", uri1, headers={"Accept": "image/webp"}
     )
@@ -711,44 +743,72 @@ def check_pagination_thumbnails_and_webp():
     )
     expect_status(response, 404, "removed plural thumbnail route is 404")
 
-    # New public extensionless access negotiates WebP by Accept
-    response = client.request("GET", large_url)
-    expect_status(response, 200, "public /i without Accept")
-    expect(response.header("Content-Type") == "image/png", "/i default content type")
-    expect(response.body == large_raw, "/i default returns original bytes")
-    expect(response.header("Vary") == "Accept", "/i varies on Accept")
-    expect(
-        response.header("Cache-Control") == "public, max-age=31536000, immutable",
-        "/i cache headers",
-    )
+    # /i/{id} without suffix returns 302 to a cacheable suffixed URL
+    for accept in [None, "*/*", "image/webp;q=0", "image/png,image/*;q=0.8"]:
+        headers = {"Accept": accept} if accept else None
+        response = client.request("GET", large_url, headers=headers)
+        expect_status(response, 302, f"/i redirect without webp Accept {accept}")
+        expect(
+            response.header("Location") == large_url + ".png",
+            f"/i Accept {accept} redirects to png",
+        )
+        expect(
+            response.header("Cache-Control") == "no-store",
+            f"/i Accept {accept} redirect no-store",
+        )
+        expect(
+            response.header("Vary") == "",
+            f"/i Accept {accept} redirect has no Vary",
+        )
 
-    response = client.request(
-        "GET", large_url, headers={"Accept": "image/webp"}
-    )
-    expect_status(response, 200, "public /i with Accept image/webp")
-    expect(response.header("Content-Type") == "image/webp", "/i returns webp")
+    for accept in ["image/webp", "image/avif,image/webp,*/*;q=0.8"]:
+        response = client.request("GET", large_url, headers={"Accept": accept})
+        expect_status(response, 302, f"/i with Accept {accept} redirects to webp")
+        expect(
+            response.header("Location") == large_url + ".webp",
+            f"/i Accept {accept} webp redirect target",
+        )
+        expect(
+            response.header("Cache-Control") == "no-store",
+            f"/i Accept {accept} webp redirect no-store",
+        )
+        expect(
+            response.header("Vary") == "",
+            f"/i Accept {accept} webp redirect has no Vary",
+        )
+
+    response = client.request("GET", large_url + ".webp")
+    expect_status(response, 200, "public /i/{id}.webp")
+    expect(response.header("Content-Type") == "image/webp", "/i/webp content type")
     expect(
         response.body[:4] == b"RIFF" and response.body[8:12] == b"WEBP",
-        "/i webp bytes",
+        "/i/webp bytes",
     )
-    expect(response.header("Vary") == "Accept", "/i webp varies on Accept")
+    expect(
+        response.header("Cache-Control") == "public, max-age=31536000, immutable",
+        "/i/webp cache headers",
+    )
+    expect(response.header("Vary") == "", "/i/webp has no Vary")
+    expect(
+        response.header("Content-Length") == str(len(response.body)),
+        "/i/webp content length",
+    )
 
     response = client.request(
-        "GET", large_url, headers={"Accept": "image/avif,image/webp,*/*;q=0.8"}
+        "GET", large_url + ".png", headers={"Accept": "image/webp"}
     )
-    expect_status(response, 200, "browser style Accept on /i")
-    expect(response.header("Content-Type") == "image/webp", "/i browser webp")
+    expect_status(response, 200, "public /i/{id}.png")
+    expect(response.header("Content-Type") == "image/png", "/i/png content type")
+    expect(response.body == large_raw, "/i/png original bytes")
+    expect(
+        response.header("Cache-Control") == "public, max-age=31536000, immutable",
+        "/i/png cache headers",
+    )
+    expect(response.header("Vary") == "", "/i/png has no Vary")
 
-    for accept in ["*/*", "image/webp;q=0", "image/png,image/*;q=0.8"]:
-        response = client.request("GET", large_url, headers={"Accept": accept})
-        expect_status(response, 200, f"/i with Accept {accept}")
-        expect(
-            response.header("Content-Type") == "image/png",
-            f"/i Accept {accept} keeps original png",
-        )
-        expect(
-            response.body == large_raw, f"/i Accept {accept} original bytes"
-        )
+    for suffix in ["gif", "bmp"]:
+        response = client.request("GET", large_url + "." + suffix)
+        expect_status(response, 404, f"/i mismatched suffix {suffix} is 404")
 
     # Legacy /uploads is original-only, even with Accept: image/webp
     response = client.request(
@@ -901,13 +961,30 @@ def check_restart_persistence(
         response = session.request(
             "GET", f"/i/{persisted_id}", headers={"Accept": "image/webp"}
         )
+        expect_status(response, 302, "v2 /i redirect after restart")
+        expect(
+            response.header("Location") == f"/i/{persisted_id}.webp",
+            "v2 /i webp redirect target after restart",
+        )
+        expect(
+            response.header("Cache-Control") == "no-store",
+            "v2 /i redirect no-store after restart",
+        )
+        response = session.request("GET", f"/i/{persisted_id}.webp")
         expect_status(response, 200, "v2 /i webp after restart")
         expect(
             response.header("Content-Type") == "image/webp",
             "v2 webp cache survives restart",
         )
+        expect(response.header("Vary") == "", "v2 /i webp has no Vary")
         response = session.request("GET", f"/i/{persisted_id}")
-        expect_status(response, 200, "v2 /i original after restart")
+        expect_status(response, 302, "v2 /i original redirect after restart")
+        expect(
+            response.header("Location") == f"/i/{persisted_id}.png",
+            "v2 /i png redirect target after restart",
+        )
+        response = session.request("GET", f"/i/{persisted_id}.png")
+        expect_status(response, 200, "v2 /i png after restart")
         expect(
             response.header("Content-Type") == "image/png",
             "v2 original content type after restart",
