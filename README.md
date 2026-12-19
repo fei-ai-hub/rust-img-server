@@ -10,6 +10,7 @@
 - CDN 与接口缓存分类：[docs/cdn.md](docs/cdn.md)
 - 设计说明：[docs/design.md](docs/design.md)
 - 部署运维：[docs/operations.md](docs/operations.md)
+- 性能测试报告：[docs/reports/2026-12-19-tx-gz-v2.0.0-performance.md](docs/reports/2026-12-19-tx-gz-v2.0.0-performance.md)
 - 发布流程：[RELEASING.md](RELEASING.md)
 
 ## 配置
