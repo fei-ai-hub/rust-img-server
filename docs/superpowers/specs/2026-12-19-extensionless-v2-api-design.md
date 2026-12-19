@@ -1,7 +1,7 @@
 # 无扩展名访问地址与 v2 图片接口设计
 
 日期：2026-12-19
-状态：已确认（最终实现已按文末“最终实现与变更记录”调整为单 URL 自动最佳格式）
+状态：已确认
 
 ## 目标
 
@@ -74,18 +74,3 @@
 - 单元测试覆盖：旧库 schema 迁移/ID 回填、v2 上传校验/错误码、v2 分页搜索/删除/缩略图、`/i/{id}` Accept 协商/回退、旧 `/uploads` 只出原图、旧列表映射字段。
 - E2E 覆盖：v2 上传、列表分页搜索、缩略图鉴权、`/i/{id}` 原图/WebP、旧接口兼容、删除/重启持久化。
 - `cargo fmt --check`、`clippy -D warnings`、`cargo test --bin img-server`、`python3 scripts/e2e_test.py --build`、`node --check web/app.js`、compose config、aarch64 check。
-
-
-## 最终实现与变更记录（2026-12-19）
-
-最初设计为 `/i/{id}` 按 `Accept` 协商并带 `Vary: Accept`；后因 EdgeOne 免费版自定义 Cache Key 不支持 HTTP 请求头，曾改为 `/i/{id}` 原图 + `/i/{id}/webp` 变体。用户指出独立变体 URL 会让用户不知道图片是否存在 WebP，最终确认采用**单 URL 自动最佳格式**方案：
-
-- `GET /i/{id}`：统一公开访问地址，无鉴权、无扩展名、无 `Vary`、不随 `Accept` 变化：
-  - PNG/JPEG 源图 → 懒生成缓存 WebP（`data/webp/`，质量 80，保留透明），成功返回 `Content-Type: image/webp`；转换/缓存失败回退原图与原 MIME；
-  - 已有 WebP → 原样返回 `image/webp`；
-  - GIF → 保留原 GIF 动图 `image/gif`。
-- `GET /i/{id}/original`：固定返回原始文件字节与存储 MIME，供脚本或需要原图的调用方使用；同样无 `Vary`、公开长缓存。
-- 不提供独立的 `/i/{id}/webp` 路由（返回 `404`）。
-- v2 API `ImageV2Item` 返回 `url: /i/{id}` 与 `original_url: /i/{id}/original`，不返回 `webp_url`；旧 `/api/images` 继续增加 `id`/`url` 映射。
-- CDN：`/i/{id}` 可长缓存（`public, max-age=31536000, immutable`），PNG/JPEG 源图的 WebP 响应直接由 CDN 按 `/i/{id}` URL 缓存和分发，EdgeOne 免费版默认 URL 缓存即可，无需请求头缓存键；`/i/{id}/original` 也按 URL 独立缓存。
-- 升级注意：由于同一 `/i/{id}` 对 PNG/JPEG 的输出从旧版原图变为 WebP，部署后必须清理 CDN `/i/*` 缓存，避免旧原图响应在 `immutable` TTL 内继续命中。

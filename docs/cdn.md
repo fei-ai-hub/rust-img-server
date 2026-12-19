@@ -3,7 +3,7 @@
 本服务按“是否允许 CDN / 共享缓存”统一划分请求路径。核心原则：
 
 - **动态与受保护接口统一放在 `/api/*`**：所有 `/api/*` 响应由路由层统一强制加上 `Cache-Control: private, no-store`，CDN 必须对 `/api/*` 不缓存（绕过缓存）。
-- **公开图片内容**：统一访问地址为 `GET /i/{id}`（无扩展名，不随 `Accept` 变化、不发送 `Vary`）：PNG/JPEG 源图懒生成并返回 WebP，已有 WebP 原样返回，GIF 保留原动图，转换失败回退原图；`GET /i/{id}/original` 固定返回原图字节与存储 MIME。两条 URL 均可被 CDN 按 URL 长缓存；PNG/JPEG 源图的 WebP 响应直接随 `/i/{id}` 走 CDN 缓存和分发，**无需 HTTP 请求头缓存键**，EdgeOne 免费版可用。旧 `GET /uploads/*path` 仅在迁移期保留，已降级为只返回原图字节。
+- **公开图片内容**：新访问地址为 `GET /i/{id}`（无扩展名），可被 CDN 长缓存；响应带 `Vary: Accept`，CDN 必须区分 WebP 与原图表示。旧 `GET /uploads/*path` 仅在迁移期保留，已降级为只返回原图字节（不做 WebP 协商、不发送 `Vary: Accept`）。
 - **健康检查保留根路径 `/healthz`、`/readyz`**：方便 Compose / 负载均衡探活，响应 `Cache-Control: no-store`，CDN 不缓存。
 - **Web 静态资源**：`/` 与 `/assets/*` 源站 `Cache-Control: no-cache`，其中 `index.html` 引用的 CSS/JS 带版本查询参数（如 `?v=1.7.0`），升级后 URL 自动变化。
 - **使用 CDN 时必须关闭源站侧 Nginx / OpenResty 反向代理缓存（`proxy_cache`）**：缓存只保留 CDN 一层；Nginx 仅做反向代理/转发，不缓存响应，也不额外添加或覆盖 `Cache-Control` 头。
@@ -14,8 +14,8 @@
 | --- | --- | --- | --- | --- |
 | 管理 / 会话 / 图片操作 API（v2 + 旧版） | `GET/POST /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`；`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*` | Bearer token 或会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`） | `private, no-store` | **不缓存 / 绕过缓存** |
 | 旧版兼容别名 | `POST /upload`（同 `/api/upload`）；`GET /thumbnail?path=...`（`307` 跳转到 `/api/thumbnail?path=...`）；`GET /thumbnails/*path`（已移除，返回 `404`） | 同对应正式接口 | `no-store` | **不缓存 / 绕过缓存**；新接入只用 `/api/*` |
-| 新公开图片访问 | `GET /i/{id}`（统一最佳格式：PNG/JPEG→WebP、WebP 原样、GIF 保留）、`GET /i/{id}/original`（原图字节） | 无 | `public, max-age=31536000, immutable`（无 `Vary`） | 可长缓存；按 URL 缓存，PNG/JPEG 的 WebP 响应随 `/i/{id}` 走 CDN，无需自定义请求头缓存键 |
-| 旧公开图片兼容 | `GET /uploads/*path`（迁移期保留） | 无 | `public, max-age=31536000, immutable`（固定原图，无 `Vary`） | 可长缓存；旧路径最终移除 |
+| 新公开图片访问 | `GET /i/{id}` | 无 | `public, max-age=31536000, immutable`；`Vary: Accept` | 可长缓存，**必须区分 `Accept`（WebP/原图）** |
+| 旧公开图片兼容 | `GET /uploads/*path`（迁移期保留） | 无 | `public, max-age=31536000, immutable`；不返回 `Vary: Accept`（固定原图） | 可长缓存；旧路径最终移除 |
 | Web 界面静态资源 | `GET /`、`GET /assets/app.css`、`GET /assets/app.js` | 无 | `no-cache` | `/` 遵循源站或部署后清理；`/assets/*` 按含 `?v=` 的完整 URL 缓存 |
 | 健康检查 | `GET /healthz`、`GET /readyz` | 无 | `no-store` | **不缓存** |
 
@@ -23,8 +23,7 @@
 
 - **`/api/*`**：只放管理、鉴权、上传、缩略图等需要动态处理/鉴权的接口；不要把受保护接口放到根路径或其他可被静态规则命中的路径。
 - **`/api/v2/images`**：新的图片管理 API：`POST` 二进制上传（`Content-Type` 为图片类型，body ≤ 7 MiB）、`GET` 分页/搜索；`DELETE /api/v2/images/{id}` 删除；`GET /api/v2/images/{id}/thumbnail` 缩略图。全部位于 `/api/*` 下，禁止 CDN 缓存。
-- **`/i/{id}`**：统一公开图片访问地址，无扩展名、无 `Vary`、不随 `Accept` 变化。PNG/JPEG 源图懒生成缓存 WebP（质量 80，保留透明），成功返回 `image/webp`，失败回退原图；已有 WebP 原样返回；GIF 保留原动图 `image/gif`。用户复制链接和前端统一使用该 URL，无需知道是否存在 WebP 变体。CDN 按该 URL 缓存并直接分发 WebP 响应。
-- **`/i/{id}/original`**：固定返回原始文件字节与存储 MIME（不转换、不随 `Accept` 变化），同样无 `Vary`、公开长缓存；供脚本或需要原图的调用方使用。不提供独立的 `/i/{id}/webp` 变体路由（访问返回 `404`）。
+- **`/i/{id}`**：新的公开图片访问路径，无扩展名；按 `Accept` 返回原图或 WebP，支持 CDN 长缓存。
 - **`/api/thumbnail?path=<urlencoded>`**：旧版缩略图接口（迁移期保留）。旧 `/thumbnail?path=...` 返回 `307` 到 `/api/thumbnail?path=...`；旧 `/thumbnails/*path` 已移除。
 - **`/api/upload` 与 `/upload`**：旧版 base64 JSON 上传接口（迁移期保留，不新增能力）；新接入使用 `POST /api/v2/images`。
 - **`/uploads/*path`**：旧公开图片路径，仅在迁移期保留并固定返回原图字节；不要把 API 或敏感文件放到 `uploads/`。
@@ -39,8 +38,8 @@
 1. **绕过 CDN 清理**：CDN 控制台“清除缓存”只清 CDN 节点，不会清源站 Nginx 缓存，发布、删除图片或改密后仍可能拿到旧响应。
 2. **鉴权泄漏**：Nginx `proxy_cache` 默认按 URL 缓存，不看 `Authorization`、Cookie 会话或 CSRF，容易缓存已鉴权的 `200` 响应并返回给未鉴权请求。
 3. **缓存状态混淆**：Nginx 常添加 `X-Cache: HIT`，而 EdgeOne 自带 `EO-Cache-Status`；两者不一致时很难判断缓存发生在哪一层。
-4. **旧输出串缓存**：`/i/{id}` 的输出会随版本演进（例如 PNG/JPEG 源图从返回原图改为返回 WebP）；若 Nginx 或 CDN 保留了旧缓存，可能在 `immutable` 长缓存期内继续返回旧格式，发布后需要清缓存。
-5. **响应头被改写**：Nginx/OpenResty 若配置了 `add_header Cache-Control`、`more_set_headers`、`expires -1` 或 Lua `header_filter_by_lua*` 改写 `Cache-Control`，可能给响应统一插入 `no-cache`，导致 `/uploads/*`、`/i/*` 无法被 CDN 正常缓存。禁用 Nginx 自身缓存请用 `proxy_cache off`，不要用 `expires -1` 或添加 `Cache-Control: no-cache` 代替。
+4. **WebP 协商串缓存**：Nginx 默认不会按 `Vary: Accept` 区分缓存对象，可能把 WebP 和原图混用。
+5. **响应头被改写**：Nginx/OpenResty 若配置了 `add_header Cache-Control`、`more_set_headers`、`expires -1` 或 Lua `header_filter_by_lua*` 改写 `Cache-Control`，可能给响应统一插入 `no-cache`，导致 `/uploads/*` 无法被 CDN 缓存。禁用 Nginx 自身缓存请用 `proxy_cache off`，不要用 `expires -1` 或添加 `Cache-Control: no-cache` 代替。
 
 ### 正确做法
 
@@ -72,7 +71,7 @@ nginx -T | grep -nE 'proxy_cache|proxy_cache_path|proxy_cache_key|proxy_cache_by
 grep -RInE 'Cache-Control|no-cache|X-Cache|proxy_cache|ngx\.header' /etc/nginx /etc/openresty /usr/local/openresty 2>/dev/null
 ```
 
-故障特征：域名响应同时出现 `EO-Cache-Status: MISS` 和 `X-Cache: HIT`，或鉴权 `200` 响应被未鉴权请求复用，或 `/uploads/*`、`/i/*` 响应被插入 `no-cache`，优先排查 Nginx/反代层缓存及响应头改写。
+故障特征：域名响应同时出现 `EO-Cache-Status: MISS` 和 `X-Cache: HIT`，或鉴权 `200` 响应被未鉴权请求复用，或 `/uploads/*` 响应被插入 `no-cache`，优先排查 Nginx/反代层缓存及响应头改写。
 
 ## CDN 配置建议（EdgeOne / Nginx 通用）
 
@@ -91,12 +90,11 @@ CDN 的缓存规则优先级高于源站响应头。**不能只依赖源站的 `
 5. **`/assets/*`：按完整 URL（包含查询串）缓存**
    - 保留查询串作为缓存键的一部分（`app.js?v=...`）；每次发布新版本会更换 `?v=`，无需清理旧 JS/CSS。
    - 不要忽略查询串，否则会命中旧版本脚本。
-6. **`/i/*`：公开图片可长缓存（例如 7–30 天）**
-   - `/i/{id}` 返回统一最佳格式（PNG/JPEG 源图输出 WebP），CDN 直接按 `/i/{id}` 这个 URL 缓存响应即可：首次回源拿到 WebP 后，后续请求由 CDN 边缘直接返回 WebP；**无需配置自定义 Cache Key 请求头**，EdgeOne 免费版的默认 URL+查询字符串缓存策略即可正常工作。
-   - `/i/{id}/original` 固定输出原图，也按 URL 独立缓存；不要把 `/original` 重写到 `/i/{id}`。
-   - 不要配置忽略路径或改写 `Content-Type`；如发布新版本改变了 `/i/{id}` 的输出格式（例如从原图改为 WebP），必须清理 `/i/*` 缓存，避免旧缓存继续命中。
+6. **`/i/*`：新公开图片可长缓存（例如 7–30 天）**
+   - **必须正确处理 `Vary: Accept`**：本服务会按 `Accept` 返回 WebP（`image/webp`）或原图。请在 CDN 缓存键中纳入 `Accept`（至少区分“包含 `image/webp`”与“其他”），或选择对 `/i/*` 不缓存，避免把 WebP 响应发给不支持 WebP 的客户端或反之。
+   - 如果 CDN 的缓存键配置不支持请求头，请先对 `/i/*` 关闭强制缓存，确认后再调整。
 7. **`/uploads/*`：迁移期旧公开图片**
-   - 固定返回原图字节（无 `Vary`），可按原图 URL 直接缓存；旧接口流量归零后按迁移计划关闭。
+   - 已固定返回原图字节（不协商 WebP，不发 `Vary: Accept`），可按原图 URL 直接缓存；旧接口流量归零后按迁移计划关闭。
 
 ### EdgeOne 检查清单
 
@@ -104,18 +102,44 @@ CDN 的缓存规则优先级高于源站响应头。**不能只依赖源站的 `
 - [ ] `/api/*` 规则为“不缓存 / 绕过缓存”，且没有开启“忽略源站 Cache-Control”。
 - [ ] `/thumbnail`、`/upload`、`/healthz`、`/readyz` 不缓存。
 - [ ] `/assets/*` 缓存键包含查询串（保留 `?v=`）。
-- [ ] `/i/{id}` 按默认 URL 缓存即可，PNG/JPEG 的 WebP 响应随该 URL 走 CDN；无需自定义请求头缓存键（EdgeOne 免费版可用）；`/i/{id}/original` 按 URL 独立缓存。
-- [ ] 修改规则或升级改变 `/i/{id}` 输出格式后清理一次 `/i/*` 站点缓存（尤其旧 `/i/*` 原图/Accept 协商缓存、旧 `/thumbnails/*`、`/thumbnail`、`/api/*` 已缓存响应）。
+- [ ] `/i/*` 缓存键区分 `Accept`，或关闭缓存；`/uploads/*` 迁移期可按固定原图缓存。
+- [ ] 修改规则后清理一次站点缓存（尤其旧 `/thumbnails/*`、`/thumbnail`、`/api/*` 已缓存响应）。
 - [ ] 发布后验证未鉴权请求 `/api/images`、`/api/thumbnail?path=...` 始终返回 `401`，不会在鉴权请求之后命中缓存返回 `200`。
 
-### EdgeOne 配置说明（免费版可用，WebP 走 CDN）
+### EdgeOne 规则引擎：为 `/i/*` 配置自定义 Cache Key（加入 `Accept`）
 
-格式已由服务端自动决定，**不需要把 `Accept` 请求头加入自定义 Cache Key**，因此 EdgeOne 免费版套餐也可以让 WebP 通过 CDN 缓存和分发：
+> **套餐限制**：EdgeOne 免费版套餐的自定义 Cache Key 仅支持查询字符串（保留/忽略所有参数）和忽略大小写，**不支持 HTTP 请求头、Cookie 或请求协议**；需升级个人版及以上才支持把 `Accept` 请求头加入缓存键。免费版若无法升级，应把 `/i/*` 配置为不缓存，或改用按 URL 参数区分格式的方案，避免 WebP/原图串缓存。
 
-- `/i/{id}`：统一公开链接；PNG/JPEG 源图在首次回源（或缓存未命中）时由源站懒生成 WebP，CDN 把返回的 WebP 响应按 `/i/{id}` URL 缓存，后续命中直接从 CDN 边缘返回 `Content-Type: image/webp`。
-- `/i/{id}/original`：固定原图字节，按 URL 独立缓存。
-- 响应均无 `Vary`；不要把 `/i/{id}` 或 `/original` 重写合并，也不要在 Nginx/边缘层按 `Accept` 改写或覆盖 `Content-Type`、`Cache-Control`。
-- 如果之前缓存过旧版 `/i/*`（原图或按 `Accept` 协商的响应），升级后必须清一次 `/i/*` 缓存，避免 `immutable` 长缓存继续返回旧格式。
+EdgeOne 站点级“自定义 Cache Key”只支持查询字符串和忽略大小写；要把 HTTP 请求头加入缓存键，必须使用**规则引擎**：
+
+1. 登录 EdgeOne 控制台，进入站点 `pic.feilewu.cn` → **站点加速** → **规则引擎**。
+2. 单击**创建规则** → **新增空白规则**。
+3. 匹配条件：
+   - Host 匹配 `pic.feilewu.cn`
+   - 并且 URL Path 匹配 `/i/*`（只作用于新的无扩展名公开访问接口）
+4. 单击**操作** → 选择 **自定义 Cache Key**。
+5. 在“HTTP 请求头”类型下添加请求头 **`Accept`**（保持查询字符串默认全部保留或不影响 `/i/{id}`；只把 `Accept` 加入缓存键，不要配置成固定值）。
+6. 单击**保存并发布**（只保存不发布不会生效）。
+7. **清除缓存**：清理整个站点缓存，或至少清理 `/i/*` 的旧缓存（之前按 URL-only 缓存的 PNG/WebP 必须先清掉）。
+8. 验证（使用两个不同 `Accept`，顺序可反）：
+
+   ```bash
+   # 应返回 image/webp，Vary: Accept
+   curl -sSI -H 'Accept: image/webp' https://pic.feilewu.cn/i/<id> \
+     | grep -iE 'HTTP/|content-type|vary|eo-cache-status'
+
+   # 再次请求不带 Accept 应返回原始 image/png，而不是 WebP
+   curl -sSI https://pic.feilewu.cn/i/<id> \
+     | grep -iE 'HTTP/|content-type|vary|eo-cache-status'
+
+   # 重复一次应分别命中各自缓存（第二次开始 EO-Cache-Status: HIT）
+   ```
+
+说明：
+
+- 若把完整 `Accept` 原样加入缓存键，不同浏览器/版本的 `Accept` 字符串会产生多个缓存变体，功能正确但命中率可能下降；仍需保证至少 WebP 与不支持 WebP 的请求不会串用。
+- 若后续要求更高缓存命中率，可以再引入规范化表示（例如按明确格式的查询参数/独立路径），但这会改变“仅 URL+Accept 协商”的约定。
+- 如果 EdgeOne 套餐/控制台不提供自定义 Cache Key 的 HTTP 请求头能力，则对 `/i/*` 配置“不缓存”，只让公开图片走源站，避免 WebP/原图串用。
 
 ### 快速自检命令
 
@@ -131,9 +155,7 @@ curl -sSI https://<domain>/api/images | grep -iE 'HTTP/|cache-control|www-authen
 curl -sSI 'https://<domain>/api/thumbnail?path=x.png' | grep -iE 'HTTP/|cache-control'
 
 # 3) 先鉴权请求 200，再未鉴权请求必须仍是 401（防止共享缓存泄漏）
-# 4) /i/{id} 输出最佳格式（PNG/JPEG 源图为 image/webp），无 Vary；连续请求观察 EO-Cache-Status
-curl -sSI https://<domain>/i/<id> | grep -iE 'content-type|cache-control|vary|eo-cache-status'
-curl -sSI https://<domain>/i/<id> | grep -iE 'content-type|eo-cache-status'
-# 5) /i/{id}/original 固定原图，无 Vary
-curl -sSI https://<domain>/i/<id>/original | grep -iE 'content-type|cache-control|vary'
+# 4) 新公开 /i/{id} 带/不带 Accept: image/webp 的 Content-Type 与 Vary 正确
+curl -sSI https://<domain>/i/<id> | grep -iE 'content-type|vary|cache-control'
+curl -sSI -H 'Accept: image/webp' https://<domain>/i/<id> | grep -iE 'content-type|vary'
 ```

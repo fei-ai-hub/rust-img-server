@@ -957,7 +957,41 @@ async fn resolve_existing_upload_file(
     Ok(current)
 }
 
-async fn stream_original_file(full_path: &std::path::Path, content_type: &str) -> Response<Body> {
+fn accepts_webp(headers: &HeaderMap) -> bool {
+    for value in headers.get_all(header::ACCEPT).iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for item in text.split(',') {
+            let mut parts = item.split(';');
+            let media = parts.next().unwrap_or_default().trim();
+            if !media.eq_ignore_ascii_case("image/webp") {
+                continue;
+            }
+            let mut quality = 1.0_f32;
+            for parameter in parts {
+                let Some((key, value)) = parameter.trim().split_once('=') else {
+                    continue;
+                };
+                if key.trim().eq_ignore_ascii_case("q") {
+                    if let Ok(parsed) = value.trim().parse::<f32>() {
+                        quality = parsed;
+                    }
+                }
+            }
+            if quality > 0.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn stream_original_file(
+    full_path: &std::path::Path,
+    content_type: &str,
+    vary_accept: bool,
+) -> Response<Body> {
     let metadata = match fs::metadata(full_path).await {
         Ok(metadata) if metadata.is_file() => metadata,
         _ => return not_found(),
@@ -1006,6 +1040,12 @@ async fn stream_original_file(full_path: &std::path::Path, content_type: &str) -
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
+    if vary_accept {
+        response.headers_mut().insert(
+            HeaderName::from_static("vary"),
+            HeaderValue::from_static("Accept"),
+        );
+    }
     response
 }
 
@@ -1019,10 +1059,14 @@ async fn serve_image(
     };
     let full_path = store.uploads_root.join(&relative_path);
     let content_type = content_type_for(relative_path.to_str().unwrap_or_default());
-    stream_original_file(&full_path, content_type).await
+    stream_original_file(&full_path, content_type, false).await
 }
 
-async fn serve_media_original(store: &MediaStore, record: &MediaRecord) -> Response<Body> {
+async fn serve_media_record(
+    store: &MediaStore,
+    record: &MediaRecord,
+    headers: &HeaderMap,
+) -> Response<Body> {
     let relative_path = match sanitize_upload_path(&record.path) {
         Some(path) => path,
         None => return not_found(),
@@ -1035,78 +1079,47 @@ async fn serve_media_original(store: &MediaStore, record: &MediaRecord) -> Respo
     } else {
         record.mime.clone()
     };
-    let full_path = store.uploads_root.join(&relative_path);
-    stream_original_file(&full_path, &mime).await
-}
-
-async fn serve_media_primary(store: &MediaStore, record: &MediaRecord) -> Response<Body> {
-    let relative_path = match sanitize_upload_path(&record.path) {
-        Some(path) => path,
-        None => return not_found(),
-    };
-    if let Err(status) = resolve_existing_upload_file(&store.uploads_root, &relative_path).await {
-        return empty_response(status);
-    }
-    let mime = if record.mime.is_empty() {
-        mime_for_format(&record.format).to_string()
-    } else {
-        record.mime.clone()
-    };
-    if matches!(mime.as_str(), "image/png" | "image/jpeg") {
+    if matches!(mime.as_str(), "image/png" | "image/jpeg") && accepts_webp(headers) {
         if let Ok(webp_path) = store.cached_webp(relative_path.clone()).await {
             if let Ok(bytes) = fs::read(&webp_path).await {
-                let len = bytes.len();
                 let mut response = Response::new(Body::from(bytes));
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
-                response.headers_mut().insert(
+                let headers_mut = response.headers_mut();
+                headers_mut.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
+                headers_mut.insert(
                     header::X_CONTENT_TYPE_OPTIONS,
                     HeaderValue::from_static("nosniff"),
                 );
-                response.headers_mut().insert(
+                headers_mut.insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+                headers_mut.insert(
+                    HeaderName::from_static("vary"),
+                    HeaderValue::from_static("Accept"),
                 );
                 return response;
             }
         }
     }
     let full_path = store.uploads_root.join(&relative_path);
-    stream_original_file(&full_path, &mime).await
+    stream_original_file(&full_path, &mime, true).await
 }
 
 async fn serve_public_image(
     Extension(store): Extension<MediaStore>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Response<Body> {
-    let record = match store.lookup_by_id(&id) {
+    let raw_id = strip_wildcard_prefix(&id);
+    let record = match store.lookup_by_id(raw_id) {
         Ok(Some(record)) => record,
         Ok(None) => return not_found(),
         Err(error) => {
-            eprintln!("failed to lookup image {}: {}", id, error);
+            eprintln!("failed to lookup image {}: {}", raw_id, error);
             return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
-    serve_media_primary(&store, &record).await
-}
-
-async fn serve_public_image_original(
-    Extension(store): Extension<MediaStore>,
-    Path(id): Path<String>,
-) -> Response<Body> {
-    let record = match store.lookup_by_id(&id) {
-        Ok(Some(record)) => record,
-        Ok(None) => return not_found(),
-        Err(error) => {
-            eprintln!("failed to lookup image {}: {}", id, error);
-            return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    };
-    serve_media_original(&store, &record).await
+    serve_media_record(&store, &record, &headers).await
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1561,7 +1574,6 @@ struct MediaRecord {
 struct ImageV2Item {
     id: String,
     url: String,
-    original_url: String,
     thumbnail_url: String,
     path: String,
     legacy_uri: String,
@@ -1581,7 +1593,6 @@ impl ImageV2Item {
         };
         Self {
             url: format!("/i/{}", record.id),
-            original_url: format!("/i/{}/original", record.id),
             thumbnail_url: format!("/api/v2/images/{}/thumbnail", record.id),
             legacy_uri: format!("/uploads/{}", record.path),
             content_type,
@@ -2897,8 +2908,7 @@ async fn main() {
         .route("/upload", post(upload))
         .route("/thumbnail", get(legacy_thumbnail_redirect))
         .route("/uploads/*path", get(serve_image))
-        .route("/i/:id", get(serve_public_image))
-        .route("/i/:id/original", get(serve_public_image_original))
+        .route("/i/*id", get(serve_public_image))
         .nest("/api", api_router())
         .layer(AddExtensionLayer::new(token))
         .layer(AddExtensionLayer::new(auth_state))
@@ -3096,8 +3106,7 @@ mod tests {
             .route("/upload", post(upload))
             .route("/thumbnail", get(legacy_thumbnail_redirect))
             .route("/uploads/*path", get(serve_image))
-            .route("/i/:id", get(serve_public_image))
-            .route("/i/:id/original", get(serve_public_image_original))
+            .route("/i/*id", get(serve_public_image))
             .nest("/api", api_router())
             .layer(AddExtensionLayer::new(TokenConfig(Arc::new(
                 token.to_string(),
@@ -5018,46 +5027,13 @@ mod tests {
         assert_eq!(&body[..], original.as_slice());
         assert!(!webp_path.exists());
 
-        // 新的统一 /i/{id} 对 PNG/JPEG 自动输出 WebP；/original 返回原始字节
-        for accept in [
-            None,
-            Some("image/webp"),
-            Some("*/*"),
-            Some("image/webp;q=0"),
-        ] {
-            let mut builder = Request::builder().method("GET").uri(&media_uri);
-            if let Some(accept) = accept {
-                builder = builder.header(header::ACCEPT, accept);
-            }
-            let response = app
-                .clone()
-                .oneshot(builder.body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(
-                response.headers().get(header::CONTENT_TYPE).unwrap(),
-                "image/webp"
-            );
-            assert!(response.headers().get("vary").is_none());
-            assert_eq!(
-                response.headers().get(header::CACHE_CONTROL).unwrap(),
-                "public, max-age=31536000, immutable"
-            );
-            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-            assert!(body.len() >= 12);
-            assert_eq!(&body[0..4], b"RIFF");
-            assert_eq!(&body[8..12], b"WEBP");
-        }
-        assert!(webp_path.exists());
-
-        let original_uri = format!("/i/{}/original", media_id);
+        // 新 /i/{id}：原图/WebP 内容协商与回退
         let response = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri(&original_uri)
+                    .uri(&media_uri)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5068,13 +5044,64 @@ mod tests {
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/png"
         );
-        assert!(response.headers().get("vary").is_none());
+        assert_eq!(
+            response.headers().get("vary").unwrap().to_str().unwrap(),
+            "Accept"
+        );
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "public, max-age=31536000, immutable"
         );
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[..], original.as_slice());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&media_uri)
+                    .header(header::ACCEPT, "image/webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/webp"
+        );
+        assert_eq!(
+            response.headers().get("vary").unwrap().to_str().unwrap(),
+            "Accept"
+        );
+        let webp_body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert!(webp_body.len() >= 12);
+        assert_eq!(&webp_body[0..4], b"RIFF");
+        assert_eq!(&webp_body[8..12], b"WEBP");
+        assert!(webp_path.exists());
+
+        for accept in ["*/*", "image/webp;q=0", "image/png,image/*;q=0.8"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(&media_uri)
+                        .header(header::ACCEPT, accept)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                "image/png"
+            );
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            assert_eq!(&body[..], original.as_slice());
+        }
 
         let response = app
             .clone()
@@ -5144,15 +5171,6 @@ mod tests {
         let webp_path = store.uploads_root.join(webp_relative);
         fs::write(&webp_path, already_bytes).await.unwrap();
         store.index_relative(webp_relative).unwrap();
-        let jpeg_relative = "2026/12/18/photo.jpg";
-        let jpeg_image = image::RgbImage::from_pixel(4, 4, image::Rgb([200, 100, 50]));
-        let mut jpeg_bytes = Vec::new();
-        JpegEncoder::new_with_quality(&mut jpeg_bytes, 85)
-            .encode_image(&jpeg_image)
-            .unwrap();
-        let jpeg_path = store.uploads_root.join(jpeg_relative);
-        fs::write(&jpeg_path, &jpeg_bytes).await.unwrap();
-        store.index_relative(jpeg_relative).unwrap();
         let items = store
             .query_images_v2(&ImageListQuery::default())
             .unwrap()
@@ -5169,12 +5187,6 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        let jpeg_id = items
-            .iter()
-            .find(|item| item.path == jpeg_relative)
-            .unwrap()
-            .id
-            .clone();
         let app = app_with_token_limiter_auth_media(
             "secret",
             UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
@@ -5187,30 +5199,12 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri(format!("/i/{}", gif_id))
+                    .header(header::ACCEPT, "image/webp")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "image/gif"
-        );
-        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        assert_eq!(&body[..], gif_bytes.as_slice());
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/i/{}/original", gif_id))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/gif"
@@ -5224,6 +5218,7 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri(format!("/i/{}", webp_id))
+                    .header(header::ACCEPT, "image/webp")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5235,46 +5230,6 @@ mod tests {
         );
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[..], already_bytes);
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/i/{}", jpeg_id))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "image/webp"
-        );
-        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        assert!(body.len() >= 12);
-        assert_eq!(&body[0..4], b"RIFF");
-        assert_eq!(&body[8..12], b"WEBP");
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/i/{}/original", jpeg_id))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "image/jpeg"
-        );
-        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        assert_eq!(&body[..], jpeg_bytes.as_slice());
 
         // cache directory blocked by a file -> fall back to original png
         let blocker = base.join("blocked-webp");
@@ -5307,6 +5262,7 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri(format!("/i/{}", png_id))
+                    .header(header::ACCEPT, "image/webp")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5358,7 +5314,6 @@ mod tests {
         let id = json["id"].as_str().unwrap().to_string();
         assert!(is_valid_media_id(&id));
         assert_eq!(json["url"], format!("/i/{}", id));
-        assert_eq!(json["original_url"], format!("/i/{}/original", id));
         assert_eq!(
             json["thumbnail_url"],
             format!("/api/v2/images/{}/thumbnail", id)
@@ -5371,7 +5326,7 @@ mod tests {
         assert!(path.ends_with(&format!("{}.png", id)));
         assert_eq!(json["legacy_uri"], format!("/uploads/{}", path));
 
-        // 统一公开访问接口自动返回 WebP；/original 返回原图
+        // 公开新访问接口
         let response = app
             .clone()
             .oneshot(
@@ -5386,33 +5341,16 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "image/webp"
+            "image/png"
         );
-        assert!(response.headers().get("vary").is_none());
+        assert_eq!(
+            response.headers().get("vary").unwrap().to_str().unwrap(),
+            "Accept"
+        );
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "public, max-age=31536000, immutable"
         );
-        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        assert_eq!(&body[0..4], b"RIFF");
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/i/{}/original", id))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "image/png"
-        );
-        assert!(response.headers().get("vary").is_none());
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[..], png.as_slice());
 
@@ -5454,10 +5392,6 @@ mod tests {
         assert_eq!(json["total_pages"], 1);
         assert_eq!(json["items"][0]["id"], id);
         assert_eq!(json["items"][0]["url"], format!("/i/{}", id));
-        assert_eq!(
-            json["items"][0]["original_url"],
-            format!("/i/{}/original", id)
-        );
         assert_eq!(
             json["items"][0]["thumbnail_url"],
             format!("/api/v2/images/{}/thumbnail", id)
@@ -5789,9 +5723,8 @@ mod tests {
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[..], png.as_slice());
 
-        // 同一旧上传文件可通过统一 /i/{id}（自动 WebP）和 /i/{id}/original（原图）访问
+        // 同一旧上传文件可通过新 /i/{id} 访问并协商 WebP
         let response = app
-            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -5809,23 +5742,6 @@ mod tests {
         );
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[0..4], b"RIFF");
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/i/{}/original", id))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "image/png"
-        );
-        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        assert_eq!(&body[..], png.as_slice());
         let _ = fs::remove_dir_all(&base).await;
     }
 }
