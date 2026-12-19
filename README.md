@@ -34,6 +34,7 @@
 
 ### CDN 缓存分类
 
+- **使用 CDN 时必须关闭源站 Nginx/OpenResty 反向代理缓存（`proxy_cache off`）**，只保留 CDN 一层缓存；Nginx 仅做转发，不额外注入/覆盖 `Cache-Control`。
 - 所有动态/受保护管理 API 统一在 **`/api/*`** 下，源站响应强制 `Cache-Control: private, no-store`；使用 CDN 时必须对 `/api/*` 配置**不缓存/绕过缓存**。
 - 公开图片 `GET /uploads/*path` 可被 CDN 长缓存（`public, max-age=31536000, immutable`），但响应带 `Vary: Accept`，CDN 缓存键必须区分 WebP/原图（或关闭该路径缓存）。
 - `/healthz`、`/readyz` 响应 `no-store`；`/` 与 `/assets/*` 源站为 `no-cache`，其中静态资源使用 `?v=<version>` 版本化查询参数。

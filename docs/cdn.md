@@ -6,6 +6,7 @@
 - **公开图片内容单独放在 `/uploads/*path`**：可被 CDN 长缓存；但响应带 `Vary: Accept`，CDN 需要区分 WebP 与原图表示。
 - **健康检查保留根路径 `/healthz`、`/readyz`**：方便 Compose / 负载均衡探活，响应 `Cache-Control: no-store`，CDN 不缓存。
 - **Web 静态资源**：`/` 与 `/assets/*` 源站 `Cache-Control: no-cache`，其中 `index.html` 引用的 CSS/JS 带版本查询参数（如 `?v=1.6.0`），升级后 URL 自动变化。
+- **使用 CDN 时必须关闭源站侧 Nginx / OpenResty 反向代理缓存（`proxy_cache`）**：缓存只保留 CDN 一层；Nginx 仅做反向代理/转发，不缓存响应，也不额外添加或覆盖 `Cache-Control` 头。
 
 ## 接口分类
 
@@ -24,6 +25,48 @@
 - **`/api/upload`**：上传图片正式路径；旧 `POST /upload` 保留兼容，行为相同。
 - **`/uploads/*path`**：唯一的公开图片内容路径，支持 CDN 加速；不要把 API 或敏感文件放到 `uploads/`。
 - **`/healthz`、`/readyz`**：运维探活路径，不迁入 `/api/`，但响应禁止缓存。
+
+## 源站 Nginx / OpenResty 反代缓存（使用 CDN 时必须关闭）
+
+**启用 CDN（如 EdgeOne）加速时，必须关闭源站侧 Nginx / OpenResty / Caddy 等反向代理的缓存（`proxy_cache`），不能让 Nginx 与 CDN 同时缓存。**
+
+原因：
+
+1. **绕过 CDN 清理**：CDN 控制台“清除缓存”只清 CDN 节点，不会清源站 Nginx 缓存，发布、删除图片或改密后仍可能拿到旧响应。
+2. **鉴权泄漏**：Nginx `proxy_cache` 默认按 URL 缓存，不看 `Authorization`、Cookie 会话或 CSRF，容易缓存已鉴权的 `200` 响应并返回给未鉴权请求。
+3. **缓存状态混淆**：Nginx 常添加 `X-Cache: HIT`，而 EdgeOne 自带 `EO-Cache-Status`；两者不一致时很难判断缓存发生在哪一层。
+4. **WebP 协商串缓存**：Nginx 默认不会按 `Vary: Accept` 区分缓存对象，可能把 WebP 和原图混用。
+5. **响应头被改写**：Nginx 若额外 `add_header Cache-Control` / `more_set_headers`，可能给响应统一插入 `no-cache`，导致 `/uploads/*` 无法被 CDN 缓存。
+
+### 正确做法
+
+- 使用 CDN 时，源站 Nginx 只做反向代理（TLS 终结/转发/客户端 IP 透传），**关闭缓存**：
+  ```nginx
+  location / {
+      proxy_pass http://img-server:3000;
+      proxy_cache off;          # 或直接删除该 location 的 proxy_cache 配置
+      proxy_buffering on;
+      # 不要额外添加 Cache-Control: no-cache
+      # 如需在代理层限流/超时，可保留对应配置
+  }
+  ```
+- 如果因故必须保留源站 Nginx 缓存，至少要对 `/api/*`、`/thumbnail`、`/upload`、`/healthz`、`/readyz` 完全关闭，并对带 Authorization/Cookie 的请求绕过；但**推荐直接关闭 Nginx 缓存，由 CDN 单层处理**：
+  ```nginx
+  proxy_cache off;
+  # 若确实无法 off，至少：
+  proxy_cache_bypass $http_authorization $cookie_img_server_session;
+  proxy_no_cache $http_authorization $cookie_img_server_session;
+  ```
+- 不要把 Nginx 的 `Cache-Control` 头改写配置与源站策略混用；源站头已经按接口分类，CDN 负责按 CDN 规则执行。
+- 修改后清理 Nginx 缓存目录（如有）并 reload；再清一次 CDN 缓存。
+
+检查源站是否存在反代缓存：
+
+```bash
+nginx -T | grep -nE 'proxy_cache|proxy_cache_path|proxy_cache_key|proxy_cache_bypass|proxy_no_cache|proxy_ignore_headers|add_header Cache-Control|more_set_headers|x-cache'
+```
+
+故障特征：域名响应同时出现 `EO-Cache-Status: MISS` 和 `X-Cache: HIT`，或鉴权 `200` 响应被未鉴权请求复用，或 `/uploads/*` 响应被插入 `no-cache`，优先排查 Nginx/反代层缓存及响应头改写。
 
 ## CDN 配置建议（EdgeOne / Nginx 通用）
 
@@ -48,6 +91,7 @@ CDN 的缓存规则优先级高于源站响应头。**不能只依赖源站的 `
 
 ### EdgeOne 检查清单
 
+- [ ] **源站 Nginx/OpenResty 反代缓存已关闭（`proxy_cache off`），且未额外注入/覆盖 `Cache-Control` 头。**
 - [ ] `/api/*` 规则为“不缓存 / 绕过缓存”，且没有开启“忽略源站 Cache-Control”。
 - [ ] `/thumbnail`、`/upload`、`/healthz`、`/readyz` 不缓存。
 - [ ] `/assets/*` 缓存键包含查询串（保留 `?v=`）。
@@ -58,6 +102,9 @@ CDN 的缓存规则优先级高于源站响应头。**不能只依赖源站的 `
 ### 快速自检命令
 
 ```bash
+# 0) 源站 Nginx 反代缓存应为关闭状态
+nginx -T 2>/dev/null | grep -nE 'proxy_cache|add_header Cache-Control|more_set_headers' || true
+
 # 1) 健康检查不可缓存
 curl -sSI https://<domain>/healthz | grep -i cache-control   # no-store
 

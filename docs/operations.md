@@ -125,7 +125,9 @@ docker compose start rust-img-server
 | Web 静态资源 | `/`、`/assets/*` | `no-cache` | `/assets/*` 按含 `?v=` 的完整 URL 缓存；`/` 遵循源站或部署后清理 |
 | 健康检查 | `/healthz`、`/readyz` | `no-store` | 不缓存 |
 
-- **关键要求**：必须在 CDN 控制台配置 `/api/*` 不缓存，不能只依赖源站 `Cache-Control`。如果 CDN 开启“忽略源站 Cache-Control / 缓存全部 200”，已鉴权的 `/api/images`、`/api/thumbnail` 响应可能被边缘缓存并泄露给未鉴权访问。
+- **关键要求**：使用 CDN 时必须关闭源站 Nginx/OpenResty 反向代理缓存（`proxy_cache off`），只保留 CDN 一层缓存；Nginx 只做转发，不要额外添加/覆盖 `Cache-Control` 头。两层缓存并存会导致 CDN 清缓存无效、已鉴权响应被 Nginx 缓存后泄露、WebP/原图 `Vary: Accept` 串缓存。
+- 必须在 CDN 控制台配置 `/api/*` 不缓存，不能只依赖源站 `Cache-Control`。如果 CDN 开启“忽略源站 Cache-Control / 缓存全部 200”，已鉴权的 `/api/images`、`/api/thumbnail` 响应可能被边缘缓存并泄露给未鉴权访问。
+- 排查时注意区分：`EO-Cache-Status` 是 EdgeOne 缓存状态，`X-Cache` 往往来自 Nginx/OpenResty 反代缓存；`EO-Cache-Status: MISS` 同时出现 `X-Cache: HIT` 基本可确定存在上游反代缓存。
 - EdgeOne 推荐规则、旧路径迁移和自检命令见 [docs/cdn.md](cdn.md)；每次发布后确认 `/` 已刷新到新的 `?v=` 静态资源版本。
 
 ## 8. 健康检查与排障
@@ -143,7 +145,7 @@ curl http://127.0.0.1:3000/readyz
 - 首次改密提示保存失败/500：确认 `/srv/rust-img-server/data` 存在且属主为 `1000:1000` 可写。
 - 启动失败且日志提示 media db / sqlite / 创建目录失败：确认 `/srv/rust-img-server/data` 属主为 `1000:1000` 且可写；数据库损坏时不要静默删除，先停止容器并保留现场，用备份恢复数据目录，或确认可重建索引后删除 `images.db`（启动会扫描 `uploads/` 重新对账，但账号状态 `auth.json` 不在此文件）。
 - 缩略图返回 500：多为原图损坏或无法解码，或 `data/thumbnails` 不可写；检查容器日志中的 `image transform failed` 与磁盘空间。原图请求仍可用；WebP 转换失败会自动回退原图。
-- CDN 后出现未鉴权访问 `/api/*` 返回 200 或旧页面/旧脚本：检查 CDN 是否为 `/api/*` 配置了不缓存、是否缓存了旧 `/` 或忽略静态资源查询串；按 [docs/cdn.md](cdn.md) 修正规则并清理 CDN 缓存。
+- CDN 后出现未鉴权访问 `/api/*` 返回 200 或旧页面/旧脚本：检查源站 Nginx/OpenResty 是否仍启用 `proxy_cache` 或改写 `Cache-Control`（使用 CDN 时必须关闭反代缓存），再检查 CDN 是否为 `/api/*` 配置了不缓存、是否缓存了旧 `/` 或忽略静态资源查询串；按 [docs/cdn.md](cdn.md) 修正并清理两层缓存。
 - 缓存占用排查：`du -sh /srv/rust-img-server/data/thumbnails /srv/rust-img-server/data/webp`；缓存随删除原图自动清理，可停机后手工清理这两个缓存目录（会自动重新生成）。
 - 拉取镜像失败：原样报告错误并停止，不要改用本地构建或其他 registry。
 - Compose healthcheck 使用镜像内的 `wget -qO- http://127.0.0.1:3000/readyz`。

@@ -97,7 +97,7 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 
 - `/healthz` 返回 `{"status":"ok"}`，`/readyz` 返回 `{"status":"ready"}`，Compose healthcheck 使用 `/readyz`。
 - 日志使用 `env_logger`/stderr；上传失败错误只记录路径与错误原因，不记录 token。
-- 接口缓存分类：`/api/*` 为禁止共享缓存的动态/受保护 API（`private, no-store`）；`/uploads/*path` 为可 CDN 缓存的公开图片；`/healthz`、`/readyz` 为 `no-store` 运维探活；`/` 与 `/assets/*` 为源站 `no-cache` 的 Web 静态资源。CDN 配置规范见 `docs/cdn.md`。
+- 接口缓存分类：`/api/*` 为禁止共享缓存的动态/受保护 API（`private, no-store`）；`/uploads/*path` 为可 CDN 缓存的公开图片；`/healthz`、`/readyz` 为 `no-store` 运维探活；`/` 与 `/assets/*` 为源站 `no-cache` 的 Web 静态资源。CDN 配置规范见 `docs/cdn.md`；使用 CDN 时源站 Nginx/OpenResty 反代必须关闭 `proxy_cache`，只保留 CDN 单层缓存。
 - 尚未实现 Prometheus `/metrics`、结构化 JSON 日志、请求 ID；这些作为后续可观测性改进项。
 
 ## 容器与部署设计
