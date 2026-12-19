@@ -182,6 +182,25 @@ pub(crate) struct ImageListQuery {
 
 pub(crate) type StoredMediaRow = (i64, i64, String, Option<String>, Option<String>, i64, i64);
 
+pub(crate) fn media_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaRecord> {
+    let path: String = row.get(1)?;
+    let format: String = row.get(2)?;
+    let mut mime: String = row.get(3)?;
+    if mime.is_empty() {
+        mime = mime_for_format(&format).to_string();
+    }
+    Ok(MediaRecord {
+        id: row.get(0)?,
+        path,
+        format,
+        mime,
+        size: row.get::<_, i64>(4)?.max(0) as u64,
+        modified: row.get::<_, i64>(5)?.max(0) as u64,
+        width: row.get::<_, i64>(6)?.max(0) as u32,
+        height: row.get::<_, i64>(7)?.max(0) as u32,
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct MediaStore {
     pub(crate) uploads_root: Arc<PathBuf>,
@@ -210,7 +229,13 @@ pub(crate) fn configure_media_connection(conn: &Connection) -> Result<(), String
              height INTEGER NOT NULL DEFAULT 0
          );
          CREATE INDEX IF NOT EXISTS idx_images_order
-             ON images(modified DESC, path ASC);",
+             ON images(modified DESC, path ASC);
+         CREATE TABLE IF NOT EXISTS legacy_image_aliases (
+             legacy_path TEXT PRIMARY KEY,
+             image_id TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_legacy_image_aliases_image_id
+             ON legacy_image_aliases(image_id);",
     )
     .map_err(|error| format!("failed to initialize sqlite schema: {}", error))?;
     migrate_media_columns(conn)?;
@@ -535,6 +560,14 @@ impl MediaStore {
             }
             used_ids.insert(id);
         }
+        tx.execute(
+            "DELETE FROM legacy_image_aliases
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM images WHERE images.id = legacy_image_aliases.image_id
+             )",
+            [],
+        )
+        .map_err(|error| format!("failed to clean orphan legacy image aliases: {}", error))?;
         tx.commit()
             .map_err(|error| format!("failed to commit reconcile: {}", error))?;
         Ok(())
@@ -647,36 +680,95 @@ impl MediaStore {
             .map_err(|_| "media db lock poisoned".to_string())?;
         let record = conn
             .query_row(
-                "SELECT id, path, format, COALESCE(mime, ''), size, modified,
+                "SELECT COALESCE(id, ''), path, format, COALESCE(mime, ''), size, modified,
                         COALESCE(width, 0), COALESCE(height, 0)
                  FROM images WHERE id = ?1",
                 params![id],
-                |row| {
-                    Ok(MediaRecord {
-                        id: row.get(0)?,
-                        path: row.get(1)?,
-                        format: row.get(2)?,
-                        mime: row.get(3)?,
-                        size: row.get::<_, i64>(4)?.max(0) as u64,
-                        modified: row.get::<_, i64>(5)?.max(0) as u64,
-                        width: row.get::<_, i64>(6)?.max(0) as u32,
-                        height: row.get::<_, i64>(7)?.max(0) as u32,
-                    })
-                },
+                media_record_from_row,
             )
             .optional()
             .map_err(|error| format!("failed to lookup media id {}: {}", id, error))?;
-        Ok(record.map(|mut record| {
-            if record.mime.is_empty() {
-                record.mime = mime_for_format(&record.format).to_string();
-            }
-            record
-        }))
+        Ok(record)
+    }
+
+    pub(crate) fn resolve_legacy_path(
+        &self,
+        legacy_path: &str,
+    ) -> Result<Option<MediaRecord>, String> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "media db lock poisoned".to_string())?;
+        let canonical = conn
+            .query_row(
+                "SELECT COALESCE(id, ''), path, format, COALESCE(mime, ''), size, modified,
+                        COALESCE(width, 0), COALESCE(height, 0)
+                 FROM images WHERE path = ?1",
+                params![legacy_path],
+                media_record_from_row,
+            )
+            .optional()
+            .map_err(|error| {
+                format!(
+                    "failed to resolve legacy media path {}: {}",
+                    legacy_path, error
+                )
+            })?;
+        if canonical.is_some() {
+            return Ok(canonical);
+        }
+        let aliased = conn
+            .query_row(
+                "SELECT COALESCE(i.id, ''), i.path, i.format, COALESCE(i.mime, ''), i.size,
+                        i.modified, COALESCE(i.width, 0), COALESCE(i.height, 0)
+                 FROM legacy_image_aliases a
+                 JOIN images i ON i.id = a.image_id
+                 WHERE a.legacy_path = ?1",
+                params![legacy_path],
+                media_record_from_row,
+            )
+            .optional()
+            .map_err(|error| {
+                format!(
+                    "failed to resolve legacy media alias {}: {}",
+                    legacy_path, error
+                )
+            })?;
+        Ok(aliased)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_legacy_alias(
+        &self,
+        legacy_path: &str,
+        image_id: &str,
+    ) -> Result<(), String> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "media db lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO legacy_image_aliases(legacy_path, image_id)
+             VALUES (?1, ?2)",
+            params![legacy_path, image_id],
+        )
+        .map_err(|error| {
+            format!(
+                "failed to insert legacy image alias {}: {}",
+                legacy_path, error
+            )
+        })?;
+        Ok(())
     }
 
     pub(crate) fn remove_relative(&self, relative: &str) {
         if let Some(relative_path) = sanitize_upload_path(relative) {
             if let Ok(conn) = self.db.lock() {
+                let _ = conn.execute(
+                    "DELETE FROM legacy_image_aliases
+                     WHERE image_id IN (SELECT id FROM images WHERE path = ?1)",
+                    params![relative],
+                );
                 let _ = conn.execute("DELETE FROM images WHERE path = ?1", params![relative]);
             }
             let _ = std::fs::remove_file(cache_file_path(&self.thumb_dir, &relative_path, "jpg"));
@@ -1312,6 +1404,67 @@ mod tests {
             .iter()
             .any(|item| item.id == "294c2ed1b93e45afa5a1970777114f5a"
                 && item.url == "/i/294c2ed1b93e45afa5a1970777114f5a"));
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_alias_resolution_and_cleanup() {
+        let (store, base) = temp_media_store();
+        let relative = "2026/12/19/canonical.png";
+        let source = store.uploads_root.join(relative);
+        fs::create_dir_all(source.parent().unwrap()).await.unwrap();
+        fs::write(&source, sample_png(2, 2)).await.unwrap();
+        store.index_relative(relative).unwrap();
+        let listed = store.query_images_v2(&ImageListQuery::default()).unwrap();
+        let id = listed.items[0].id.clone();
+
+        let canonical = store
+            .resolve_legacy_path(relative)
+            .unwrap()
+            .expect("canonical path resolves");
+        assert_eq!(canonical.id, id);
+        assert_eq!(canonical.path, relative);
+        assert_eq!(canonical.mime, "image/png");
+
+        let old_path = "img/2021/06/16/20210616171819.image";
+        store.insert_legacy_alias(old_path, &id).unwrap();
+        let aliased = store
+            .resolve_legacy_path(old_path)
+            .unwrap()
+            .expect("legacy alias resolves");
+        assert_eq!(aliased.id, id);
+        assert_eq!(aliased.path, relative);
+        assert!(store
+            .resolve_legacy_path("img/missing.image")
+            .unwrap()
+            .is_none());
+
+        store.remove_relative(relative);
+        assert!(store.resolve_legacy_path(old_path).unwrap().is_none());
+        assert!(store.resolve_legacy_path(relative).unwrap().is_none());
+        {
+            let conn = store.db.lock().unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM legacy_image_aliases", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+
+        store
+            .insert_legacy_alias("img/orphan.image", "0123456789abcdef0123456789abcdef")
+            .unwrap();
+        store.reconcile().unwrap();
+        {
+            let conn = store.db.lock().unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM legacy_image_aliases", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0);
+        }
         let _ = fs::remove_dir_all(&base).await;
     }
 }
