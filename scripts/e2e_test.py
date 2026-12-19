@@ -1008,6 +1008,7 @@ def check_api_key_management():
             )
 
     for bad in [
+        {"name": "bad"},
         {"name": "", "expires_in_days": 90},
         {"name": "bad", "expires_in_days": 0},
         {"name": "bad", "expires_in_days": 3651},

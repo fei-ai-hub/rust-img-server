@@ -78,7 +78,26 @@ pub(crate) async fn legacy_thumbnail_redirect(RawQuery(query): RawQuery) -> Resp
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateApiKeyReq {
     pub(crate) name: String,
-    pub(crate) expires_in_days: Option<u32>,
+    pub(crate) expires_in_days: serde_json::Value,
+}
+
+fn parse_expires_in_days(value: &serde_json::Value) -> Result<Option<u32>, StatusCode> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(number) => {
+            let Some(days) = number.as_u64() else {
+                return Err(StatusCode::BAD_REQUEST);
+            };
+            let Ok(days) = u32::try_from(days) else {
+                return Err(StatusCode::BAD_REQUEST);
+            };
+            if days == 0 || days > API_KEY_MAX_DAYS {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Ok(Some(days))
+        }
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -105,8 +124,12 @@ pub(crate) async fn create_api_key(
     _session: AdminSession,
     SessionJson(req): SessionJson<CreateApiKeyReq>,
 ) -> Response<Body> {
+    let expires_in_days = match parse_expires_in_days(&req.expires_in_days) {
+        Ok(value) => value,
+        Err(status) => return empty_response(status),
+    };
     match api_keys
-        .create(&req.name, req.expires_in_days, unix_now())
+        .create(&req.name, expires_in_days, unix_now())
         .await
     {
         Ok(created) => json_response(
@@ -751,6 +774,8 @@ mod tests {
 
         // invalid create bodies
         for body in [
+            r#"{"name":"bad"}"#,
+            r#"{"name":"bad"}"#,
             r#"{"name":"","expires_in_days":90}"#,
             r#"{"name":"bad","expires_in_days":0}"#,
             r#"{"name":"bad","expires_in_days":3651}"#,

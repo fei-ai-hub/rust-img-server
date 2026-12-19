@@ -86,7 +86,11 @@ impl ApiKeyStore {
     pub(crate) async fn load(path: PathBuf) -> Result<Self, String> {
         let keys = match fs::read(&path).await {
             Ok(bytes) => {
-                let file: ApiKeysFile = serde_json::from_slice(&bytes).map_err(|error| {
+                let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+                    format!("invalid api keys state {}: {}", path.display(), error)
+                })?;
+                validate_raw_api_keys_json(&raw, &path)?;
+                let file: ApiKeysFile = serde_json::from_value(raw).map_err(|error| {
                     format!("invalid api keys state {}: {}", path.display(), error)
                 })?;
                 validate_records(&file.keys, &path)?;
@@ -236,6 +240,54 @@ impl ApiKeyStore {
     }
 }
 
+fn validate_raw_api_keys_json(value: &serde_json::Value, path: &Path) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "invalid api keys state {}: expected object",
+            path.display()
+        ));
+    };
+    let Some(keys) = object.get("keys").and_then(|keys| keys.as_array()) else {
+        return Err(format!(
+            "invalid api keys state {}: missing keys array",
+            path.display()
+        ));
+    };
+    for key in keys {
+        let Some(record) = key.as_object() else {
+            return Err(format!(
+                "invalid api keys state {}: key entry must be object",
+                path.display()
+            ));
+        };
+        for field in [
+            "id",
+            "name",
+            "prefix",
+            "key_hash",
+            "created_at",
+            "expires_at",
+            "last_used_at",
+            "revoked_at",
+        ] {
+            if !record.contains_key(field) {
+                return Err(format!(
+                    "invalid api keys state {}: missing field {}",
+                    path.display(),
+                    field
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn validate_records(records: &[ApiKeyRecord], path: &Path) -> Result<(), String> {
     let mut ids = HashSet::new();
     let mut hashes = HashSet::new();
@@ -255,15 +307,17 @@ fn validate_records(records: &[ApiKeyRecord], path: &Path) -> Result<(), String>
                 path.display()
             ));
         }
-        if !record.prefix.starts_with(API_KEY_PREFIX)
-            || record.prefix.len() != API_KEY_PREFIX.len() + 8
-        {
+        let prefix_hex = record
+            .prefix
+            .strip_prefix(API_KEY_PREFIX)
+            .unwrap_or_default();
+        if prefix_hex.len() != 8 || !is_lower_hex(prefix_hex) {
             return Err(format!(
                 "invalid api keys state {}: invalid key prefix",
                 path.display()
             ));
         }
-        if record.key_hash.len() != 64 || !record.key_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if record.key_hash.len() != 64 || !is_lower_hex(&record.key_hash) {
             return Err(format!(
                 "invalid api keys state {}: invalid key hash",
                 path.display()
@@ -571,6 +625,86 @@ mod tests {
             .unwrap();
         assert!(ApiKeyStore::load(base.join("bad.json")).await.is_err());
         let _ = tokio::fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn corrupt_record_fields_fail_load() {
+        let (_, base) = temp_store().await;
+        tokio::fs::create_dir_all(&base).await.unwrap();
+        let valid: serde_json::Value = serde_json::json!({
+            "id": "0123456789abcdef0123456789abcdef",
+            "name": "key",
+            "prefix": "ris_1a2b3c4d",
+            "key_hash": "a".repeat(64),
+            "created_at": 1_700_000_000,
+            "expires_at": null,
+            "last_used_at": null,
+            "revoked_at": null
+        });
+        let mut missing_revoked = valid.clone();
+        missing_revoked
+            .as_object_mut()
+            .unwrap()
+            .remove("revoked_at");
+        let mut missing_expires = valid.clone();
+        missing_expires
+            .as_object_mut()
+            .unwrap()
+            .remove("expires_at");
+        let mut bad_prefix = valid.clone();
+        bad_prefix["prefix"] = serde_json::json!("ris_1A2b3c4d");
+        let mut bad_hash = valid.clone();
+        bad_hash["key_hash"] = serde_json::json!("A".repeat(64));
+        for (index, record) in [missing_revoked, missing_expires, bad_prefix, bad_hash]
+            .into_iter()
+            .enumerate()
+        {
+            let path = base.join(format!("bad-{}.json", index));
+            let contents = serde_json::json!({"keys": [record]}).to_string();
+            tokio::fs::write(&path, contents).await.unwrap();
+            assert!(
+                ApiKeyStore::load(path).await.is_err(),
+                "malformed record {} must fail load",
+                index
+            );
+        }
+        let _ = tokio::fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn save_failure_keeps_memory_state_unchanged() {
+        let (store, base) = temp_store().await;
+        let now = 1_700_000_000;
+        // api_keys.json's parent directory will be a regular file -> create fails
+        tokio::fs::write(&base, b"blocker").await.unwrap();
+        assert_eq!(
+            store.create("blocked", Some(90), now).await.unwrap_err(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(store.list(now).await.is_empty());
+
+        // restore directory, create a key, then block writes again
+        tokio::fs::remove_file(&base).await.unwrap();
+        tokio::fs::create_dir_all(&base).await.unwrap();
+        let created = store.create("live", Some(90), now).await.unwrap();
+        tokio::fs::rename(&base, base.with_extension("moved"))
+            .await
+            .unwrap();
+        tokio::fs::write(&base, b"blocker").await.unwrap();
+        assert_eq!(
+            store.revoke(&created.item.id, now + 1).await.unwrap_err(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            store.delete(&created.item.id).await.unwrap_err(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let listed = store.list(now + 2).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, "active");
+        assert_eq!(listed[0].revoked_at, None);
+        let _ = tokio::fs::remove_file(&base).await;
+        let _ = tokio::fs::remove_dir_all(base.with_extension("moved")).await;
     }
 
     #[tokio::test]
