@@ -251,7 +251,10 @@ def check_static_and_health():
     expect("X-CSRF-Token" in js, "app.js sends CSRF header")
     expect("sessionStorage" not in js, "app.js must not store token in sessionStorage")
     expect("UPLOAD_TOKEN" not in js, "app.js must not reference static token")
-    expect("/thumbnails/" in js, "app.js uses server-side thumbnails")
+    expect("/thumbnail?path=" in js, "app.js uses escape-ready thumbnail URLs")
+    expect("item.thumbnail_uri" in js, "app.js prefers thumbnail_uri")
+    expect("function loadSession(" in js, "app.js defines session bootstrap")
+    expect("loadSession();" in js, "app.js invokes session bootstrap on load")
     expect("page_size" in js, "app.js sends pagination parameters")
     expect('id="pagination"' in html, "index contains pagination controls")
 
@@ -508,7 +511,8 @@ def check_pagination_thumbnails_and_webp():
     )
     for item in first["items"]:
         expect(
-            item.get("thumbnail_uri") == "/thumbnails/" + item["path"],
+            item.get("thumbnail_uri")
+            == "/thumbnail?path=" + quote(item["path"], safe=""),
             "image item includes thumbnail_uri",
         )
     page1_paths = {item["path"] for item in first["items"]}
@@ -567,18 +571,25 @@ def check_pagination_thumbnails_and_webp():
     expect(response.json()["items"] == [], "search without match has no items")
 
     # Thumbnails require auth and return JPEG; traversal and symlinks are rejected
-    response = bearer.request("GET", f"/thumbnails/{large_rel}")
+    large_thumb = f"/thumbnail?path={quote(large_rel, safe='')}"
+    response = bearer.request("GET", large_thumb)
     expect_status(response, 401, "thumbnail requires auth")
     response = bearer.request(
         "GET",
-        "/thumbnails/%2e%2e/Cargo.toml",
+        f"/thumbnail?path={quote('../Cargo.toml', safe='')}",
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
     expect_status(response, 404, "thumbnail traversal rejected")
-
     response = bearer.request(
         "GET",
         f"/thumbnails/{large_rel}",
+        auth=f"Bearer {UPLOAD_TOKEN}",
+    )
+    expect_status(response, 404, "legacy thumbnail path removed")
+
+    response = bearer.request(
+        "GET",
+        large_thumb,
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
     expect_status(response, 200, "thumbnail generated via bearer")
@@ -588,10 +599,10 @@ def check_pagination_thumbnails_and_webp():
     )
     expect(response.body[:2] == b"\xff\xd8", "thumbnail is JPEG bytes")
     expect(
-        response.header("Cache-Control") == "private, max-age=86400",
-        "thumbnail cache header present",
+        response.header("Cache-Control") == "private, no-store",
+        "thumbnail not shared-cacheable",
     )
-    response = client.request("GET", f"/thumbnails/{large_rel}")
+    response = client.request("GET", large_thumb)
     expect_status(response, 200, "thumbnail served via session cookie")
 
     # Original image content negotiation
@@ -645,8 +656,9 @@ def check_pagination_thumbnails_and_webp():
 
     # Deleting an image removes it from SQLite and invalidates its thumbnail
     removed_rel = paths[0]
+    removed_thumb = f"/thumbnail?path={quote(removed_rel, safe='')}"
     response = bearer.request(
-        "GET", f"/thumbnails/{removed_rel}", auth=f"Bearer {UPLOAD_TOKEN}"
+        "GET", removed_thumb, auth=f"Bearer {UPLOAD_TOKEN}"
     )
     expect_status(response, 200, "thumbnail before delete")
     response = bearer.request(
@@ -656,7 +668,7 @@ def check_pagination_thumbnails_and_webp():
     )
     expect_status(response, 204, "delete indexed image")
     response = bearer.request(
-        "GET", f"/thumbnails/{removed_rel}", auth=f"Bearer {UPLOAD_TOKEN}"
+        "GET", removed_thumb, auth=f"Bearer {UPLOAD_TOKEN}"
     )
     expect_status(response, 404, "deleted image thumbnail gone")
     response = bearer.request("GET", f"/uploads/{removed_rel}")
@@ -754,7 +766,10 @@ def check_restart_persistence(
                 and response.json()["items"][0]["path"] == persisted_png_rel,
                 "sqlite index survives restart",
             )
-            response = session.request("GET", f"/thumbnails/{persisted_png_rel}")
+            response = session.request(
+                "GET",
+                f"/thumbnail?path={quote(persisted_png_rel, safe='')}",
+            )
             expect_status(response, 200, "thumbnail available after restart")
             response = session.request(
                 "GET",

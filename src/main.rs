@@ -1328,12 +1328,27 @@ impl ImageItem {
     fn new(path: String, size: u64, modified: u64) -> Self {
         Self {
             uri: format!("/uploads/{}", path),
-            thumbnail_uri: format!("/thumbnails/{}", path),
+            thumbnail_uri: format!("/thumbnail?path={}", encode_query_value(&path)),
             path,
             size,
             modified,
         }
     }
+}
+
+fn encode_query_value(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
 }
 
 #[derive(Debug, Serialize)]
@@ -1957,12 +1972,13 @@ fn generate_webp_file(source: &std::path::Path, dest: &std::path::Path) -> Resul
     write_cache_file(dest, data)
 }
 
-async fn thumbnail_image(
-    Extension(store): Extension<MediaStore>,
-    _auth: ApiAuth,
-    Path(path): Path<String>,
-) -> Response<Body> {
-    let relative_path = match sanitize_upload_path(strip_wildcard_prefix(&path)) {
+#[derive(Debug, Deserialize)]
+struct ThumbnailQuery {
+    path: String,
+}
+
+async fn thumbnail_image_impl(store: &MediaStore, raw_path: &str) -> Response<Body> {
+    let relative_path = match sanitize_upload_path(raw_path) {
         Some(path) => path,
         None => return not_found(),
     };
@@ -1985,7 +2001,7 @@ async fn thumbnail_image(
                 );
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
-                    HeaderValue::from_static("private, max-age=86400"),
+                    HeaderValue::from_static("private, no-store"),
                 );
                 response
             }
@@ -1993,6 +2009,14 @@ async fn thumbnail_image(
         },
         Err(status) => empty_response(status),
     }
+}
+
+async fn thumbnail_image(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Query(query): Query<ThumbnailQuery>,
+) -> Response<Body> {
+    thumbnail_image_impl(&store, &query.path).await
 }
 
 #[cfg(test)]
@@ -2197,7 +2221,7 @@ async fn main() {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/upload", post(upload))
-        .route("/thumbnails/*path", get(thumbnail_image))
+        .route("/thumbnail", get(thumbnail_image))
         .route("/uploads/*path", get(serve_image))
         .layer(AddExtensionLayer::new(token))
         .layer(AddExtensionLayer::new(auth_state))
@@ -2220,6 +2244,14 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn encode_query_value_escapes_reserved_bytes() {
+        assert_eq!(
+            encode_query_value("a b+c/图.png"),
+            "a%20b%2Bc%2F%E5%9B%BE.png"
+        );
+    }
 
     #[test]
     fn constant_time_eq_matches_equal() {
@@ -2392,7 +2424,7 @@ mod tests {
             .route("/healthz", get(healthz))
             .route("/readyz", get(readyz))
             .route("/upload", post(upload))
-            .route("/thumbnails/*path", get(thumbnail_image))
+            .route("/thumbnail", get(thumbnail_image))
             .route("/uploads/*path", get(serve_image))
             .layer(AddExtensionLayer::new(TokenConfig(Arc::new(
                 token.to_string(),
@@ -2509,6 +2541,7 @@ mod tests {
         assert!(html.contains("id=\"login-form\""));
         assert!(html.contains("id=\"password-form\""));
         assert!(html.contains("id=\"upload-input\""));
+        assert!(html.contains("id=\"pagination\""));
         assert!(html.contains("method=\"post\""));
         assert!(!html.contains("UPLOAD_TOKEN"));
     }
@@ -2556,6 +2589,10 @@ mod tests {
                 assert!(!text.contains("UPLOAD_TOKEN"));
                 assert!(text.contains("/api/session"));
                 assert!(text.contains("X-CSRF-Token"));
+                assert!(text.contains("function loadSession("));
+                assert!(text.contains("loadSession();"));
+                assert!(text.contains("item.thumbnail_uri"));
+                assert!(text.contains("/thumbnail?path="));
             }
         }
     }
@@ -3853,7 +3890,10 @@ mod tests {
         assert_eq!(legacy.total, 5);
         assert_eq!(legacy.items.len(), 5);
         assert_eq!(legacy.items[0].path, "2026/12/18/image-4.png");
-        assert!(legacy.items[0].thumbnail_uri.starts_with("/thumbnails/"));
+        assert!(legacy.items[0]
+            .thumbnail_uri
+            .starts_with("/thumbnail?path="));
+        assert!(!legacy.items[0].thumbnail_uri.contains("/thumbnails/"));
         assert!(legacy.items[0].uri.starts_with("/uploads/"));
 
         let page1 = store
@@ -3983,7 +4023,7 @@ mod tests {
         assert!(json["items"][0]["thumbnail_uri"]
             .as_str()
             .unwrap()
-            .starts_with("/thumbnails/"));
+            .starts_with("/thumbnail?path="));
 
         let response = app
             .oneshot(
@@ -4020,13 +4060,14 @@ mod tests {
             test_auth_state(),
             store.clone(),
         );
+        let thumbnail_uri = format!("/thumbnail?path={}", encode_query_value(relative));
 
         let response = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("/thumbnails/{}", relative))
+                    .uri(&thumbnail_uri)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4039,7 +4080,21 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("/thumbnails/{}", relative))
+                    .uri("/thumbnails/2026/12/18/big.png")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&thumbnail_uri)
                     .header(header::AUTHORIZATION, "Bearer secret")
                     .body(Body::empty())
                     .unwrap(),
@@ -4050,6 +4105,10 @@ mod tests {
         assert_eq!(
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/jpeg"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
         );
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert!(body.starts_with(&[0xFF, 0xD8]));
@@ -4072,7 +4131,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("/thumbnails/{}", relative))
+                    .uri(&thumbnail_uri)
                     .header(header::AUTHORIZATION, "Bearer secret")
                     .body(Body::empty())
                     .unwrap(),

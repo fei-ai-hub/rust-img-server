@@ -6,7 +6,7 @@
 
 - `POST /upload`：校验 `UPLOAD_TOKEN`/会话后接收 base64 data URL，解码并写入 `uploads/YYYY/MM/DD/<uuid>.<ext>`，同步写入 SQLite 索引，返回 `{"uri":"/uploads/..."}`。
 - `GET /uploads/*path`：公开读取图片；显式 `Accept: image/webp` 且源为 png/jpg/jpeg 时懒生成缓存 WebP，否则原样返回原图。
-- `GET /thumbnails/*path`：受鉴权保护，懒生成并缓存 JPEG 缩略图。
+- `GET /thumbnail?path=...`：受鉴权保护，懒生成并缓存 JPEG 缩略图。
 - `GET /healthz`、`GET /readyz`：供 Compose healthcheck 和负载均衡探活。
 - `GET /`、`GET /assets/app.css`、`GET /assets/app.js`：内嵌的图片管理 Web 界面静态资源。
 - `GET /api/images`、`DELETE /api/images/*path`：受 Bearer `UPLOAD_TOKEN` 或会话 Cookie 保护的图片分页/搜索列表与删除管理接口（列表数据来自 SQLite 索引）。
@@ -24,7 +24,7 @@ HTTP 请求
   ├── /api/session*            → 账号密码登录/会话/改密/登出
   ├── /api/images              → Bearer token 或会话 Cookie → MediaStore/SQLite 分页或全量查询
   ├── /api/images/*path        → Bearer token 或会话 Cookie(+CSRF) → 普通图片文件校验 → 删除并清理索引/缓存
-  ├── /thumbnails/*path        → Bearer token 或会话 Cookie → MediaStore 懒生成/读取 JPEG 缩略图
+  ├── /thumbnail?path=...      → Bearer token 或会话 Cookie → MediaStore 懒生成/读取 JPEG 缩略图
   ├── /upload                  → Bearer token 或会话 Cookie(+CSRF) + UploadPermit + UploadBody → 解码落盘 → SQLite 索引
   └── /uploads/*path           → 路径校验 → Accept 协商（可选 WebP 缓存）→ tokio::fs 流式响应
 ```
@@ -61,7 +61,7 @@ HTTP 请求
 
 ## 缩略图与 WebP 协商
 
-- 缩略图：`GET /thumbnails/*path` 需要 `ApiAuth`，校验相对路径与普通文件（拒绝符号链接/祖先符号链接/非法组件/非图片扩展名）。首次访问在 `spawn_blocking` 中解码原图，等比缩放至最长边 480px，透明图合成白底后以 JPEG 质量 75 编码，原子写入 `data/thumbnails/<relative>.jpg`；后续访问按缓存大于等于源修改时间判断复用，源更新后重建。响应带 `private, max-age=86400`。
+- 缩略图：`GET /thumbnail?path=...` 需要 `ApiAuth`，校验 URL 编码后的相对路径与普通文件（拒绝符号链接/祖先符号链接/非法组件/非图片扩展名）。使用查询参数而不是带图片扩展名的路径，避免 CDN 把受鉴权缩略图按静态图片缓存后公开复用；旧 `/thumbnails/*path` 路由已移除。首次访问在 `spawn_blocking` 中解码原图，等比缩放至最长边 480px，透明图合成白底后以 JPEG 质量 75 编码，原子写入 `data/thumbnails/<relative>.jpg`；后续访问按缓存大于等于源修改时间判断复用，源更新后重建。响应带 `private, no-store`。
 - 原图 WebP：`GET /uploads/*path` 保持公开。仅当 `Accept` 头显式包含 `image/webp` 且 q>0、源扩展名为 png/jpg/jpeg 时，在 `spawn_blocking` 中解码并以 libwebp 有损质量 80 编码（RGBA 源保留透明通道），原子写入 `data/webp/<relative>.webp`；`.webp` 源和 GIF 不转换，直接流式返回原文件。无显式 WebP / `*/*` / `q=0` 返回原始字节与原 `Content-Type`。所有原图响应均带 `Vary: Accept`；转换失败/缓存不可写时回退原图读取。
 - 缩略图与 WebP 生成共用 `Semaphore(2)` 限制并行转换数，转换与缓存读写不阻塞异步运行时。
 

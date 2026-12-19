@@ -162,7 +162,7 @@
   }
 
   function encodeThumbnailUri(path) {
-    return "/thumbnails/" + path.split("/").map(encodeURIComponent).join("/");
+    return "/thumbnail?path=" + encodeURIComponent(path);
   }
 
   function encodeApiPath(path) {
@@ -382,6 +382,34 @@
       emptyMessage.textContent = query ? "没有匹配的图片。" : "还没有上传图片。";
     }
     updatePagination();
+  }
+
+  async function loadSession() {
+    clearError();
+    try {
+      const response = await apiFetch("/api/session");
+      if (response.status === 401) {
+        resetSession();
+        showLoginPanel("");
+        return;
+      }
+      if (!response.ok) {
+        resetSession();
+        showLoginPanel(`读取会话失败（HTTP ${response.status}）`);
+        return;
+      }
+      const info = await response.json();
+      updateSession(info);
+      if (mustChangePassword) {
+        showPasswordPanel(true);
+      } else {
+        showManagerPanel();
+        await loadImages();
+      }
+    } catch (error) {
+      resetSession();
+      showLoginPanel(error instanceof Error ? error.message : "无法读取会话");
+    }
   }
 
   async function loadImages() {

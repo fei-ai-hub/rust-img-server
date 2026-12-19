@@ -4,7 +4,7 @@
 
 ## 鉴权
 
-- 现有业务接口 `POST /upload`、`GET /api/images`、`DELETE /api/images/*path` 以及缩略图接口 `GET /thumbnails/*path` 继续支持请求头 `Authorization: Bearer <UPLOAD_TOKEN>`，状态码和 `WWW-Authenticate: Bearer` 行为保持不变；同时支持 Web 会话 Cookie（详见“会话与账户”）。
+- 现有业务接口 `POST /upload`、`GET /api/images`、`DELETE /api/images/*path` 以及缩略图接口 `GET /thumbnail?path=...` 继续支持请求头 `Authorization: Bearer <UPLOAD_TOKEN>`，状态码和 `WWW-Authenticate: Bearer` 行为保持不变；同时支持 Web 会话 Cookie（详见“会话与账户”）。
 - 使用 Cookie 会话的 `POST`/`DELETE` 请求必须携带 `X-CSRF-Token: <csrf_token>`；Bearer token 请求不需要 CSRF。
 - 如果请求带有 `Authorization` 头，则只按 Bearer token 校验，不会回退到 Cookie 会话。
 - 会话处于 `must_change_password=true` 时，访问 `GET /api/images`、`DELETE /api/images/*path`、`POST /upload` 返回 `403` 和 `{"error":"password_change_required"}`。
@@ -144,15 +144,15 @@ Content-Type: application/json
 
 ## 读取缩略图
 
-### `GET /thumbnails/*path`
+### `GET /thumbnail?path=<urlencoded>`
 
-需要 `Authorization: Bearer <token>` 或有效会话 Cookie；`path` 为 `uploads/` 下的相对图片路径。首次访问时解码原图并按需生成 JPEG 缩略图（缩放至最长边 480px，质量 75，透明背景合成白底），缓存到 `data/thumbnails/`，源文件修改时间更新后重新生成。
+需要 `Authorization: Bearer <token>` 或有效会话 Cookie；`path` 为 `uploads/` 下的相对图片路径（URL 编码，例如 `2026%2F12%2F18%2Fxxx.png`）。使用无图片扩展名的查询参数路径，避免 CDN/反向代理把受鉴权缩略图当作静态图片缓存；旧的 `/thumbnails/*path` 路由已移除。首次访问时解码原图并按需生成 JPEG 缩略图（缩放至最长边 480px，质量 75，透明背景合成白底），缓存到 `data/thumbnails/`，源文件修改时间更新后重新生成。
 
 成功响应 `200 OK`：
 
 - `Content-Type: image/jpeg`
 - `X-Content-Type-Options: nosniff`
-- `Cache-Control: private, max-age=86400`
+- `Cache-Control: private, no-store`
 - 响应体为 JPEG 字节
 
 错误响应：
@@ -205,7 +205,7 @@ Content-Type: application/json
     {
       "path": "2026/12/18/5f0c2a5e-6e0a-4a0d-9c7a-0a0b0c0d0e0f.png",
       "uri": "/uploads/2026/12/18/5f0c2a5e-6e0a-4a0d-9c7a-0a0b0c0d0e0f.png",
-      "thumbnail_uri": "/thumbnails/2026/12/18/5f0c2a5e-6e0a-4a0d-9c7a-0a0b0c0d0e0f.png",
+      "thumbnail_uri": "/thumbnail?path=2026%2F12%2F18%2F5f0c2a5e-6e0a-4a0d-9c7a-0a0b0c0d0e0f.png",
       "size": 12345,
       "modified": 1766000000
     }
@@ -217,7 +217,7 @@ Content-Type: application/json
 }
 ```
 
-- `thumbnail_uri` 为受鉴权保护的缩略图接口路径。
+- `thumbnail_uri` 为受鉴权保护的缩略图接口路径（已做 URL 编码，`Cache-Control: private, no-store`，不应被共享缓存/CDN 缓存）。
 - `modified` 为文件修改时间（Unix 秒）；无法读取时为 `0`。
 - 错误响应：`400 Bad Request`（分页参数非法）、`401 Unauthorized`（鉴权失败）、`500 Internal Server Error`（索引查询失败）。
 

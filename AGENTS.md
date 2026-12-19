@@ -40,11 +40,11 @@ cargo test --bin img-server
 
 - Bearer token 路径由 `UploadAuth` 提取器校验（常量时间比较），缺失/错误 token 返回 `401` 并带 `WWW-Authenticate: Bearer`；`ApiAuth` 在 Bearer 之外额外接受有效会话 Cookie。
 - `GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 公开；不要把敏感文件放入 `uploads/`。
-- `GET /api/images`、`DELETE /api/images/*path`、`GET /thumbnails/*path` 必须由 Bearer token 或有效会话 Cookie 保护；列表忽略符号链接/非图片；删除只允许普通图片文件，拒绝 `..`、目录、符号链接和非图片（返回 `404`），同步删除 SQLite 索引与缩略图/WebP 缓存，清理空日期目录但不删除 `uploads/` 根目录。
-- 原图 `GET /uploads/*path` 默认保持原始字节与 Content-Type；只有 `Accept` 显式包含 `image/webp` 且 q>0、源为 png/jpg/jpeg 时才懒生成并缓存 WebP（质量 80，保留透明），GIF/已有 WebP 不转换，失败必须回退原图；所有原图响应带 `Vary: Accept`。缩略图（最长边 480px JPEG 质量 75）与 WebP 转换必须在 `spawn_blocking` 执行并共享并发上限 2；缩略图响应 `private, max-age=86400`。
+- `GET /api/images`、`DELETE /api/images/*path`、`GET /thumbnail?path=...` 必须由 Bearer token 或有效会话 Cookie 保护；列表忽略符号链接/非图片；删除只允许普通图片文件，拒绝 `..`、目录、符号链接和非图片（返回 `404`），同步删除 SQLite 索引与缩略图/WebP 缓存，清理空日期目录但不删除 `uploads/` 根目录。
+- 原图 `GET /uploads/*path` 默认保持原始字节与 Content-Type；只有 `Accept` 显式包含 `image/webp` 且 q>0、源为 png/jpg/jpeg 时才懒生成并缓存 WebP（质量 80，保留透明），GIF/已有 WebP 不转换，失败必须回退原图；所有原图响应带 `Vary: Accept`。缩略图（最长边 480px JPEG 质量 75）与 WebP 转换必须在 `spawn_blocking` 执行并共享并发上限 2；缩略图接口必须使用无图片扩展名的查询参数 URL（`/thumbnail?path=...`）并返回 `Cache-Control: private, no-store`，不得让 CDN/共享缓存公开复用受鉴权缩略图；旧 `/thumbnails/*path` 路由保持移除。
 - 静态资源响应必须保留 `nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-cache` 和严格 CSP；前端不得引入内联脚本/样式、外部 CDN 或把服务端字符串拼进 `innerHTML`；浏览器只使用 `HttpOnly` + `SameSite=Strict` 会话 Cookie，非安全方法附带 `X-CSRF-Token`，不得在浏览器保存 `UPLOAD_TOKEN`。
 - 账户与密码：默认 `admin`、初始空密码、首次登录强制改密（8–128 字符）；密码使用 Argon2id + 随机盐，状态文件原子写入且 Unix 权限 `0600`，损坏时启动失败不得静默重置。登录失败限流；改密轮换并失效旧会话。`must_change_password=true` 的会话只能访问会话/改密/登出接口，其他受保护接口返回 `403 password_change_required`。
-- 双鉴权兼容：`POST /upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /thumbnails/*path` 同时支持现有 Bearer `UPLOAD_TOKEN` 和 Cookie 会话；带 `Authorization` 头时只按 Bearer 校验，不回退 Cookie；Bearer 路径行为/状态码保持兼容。
+- 双鉴权兼容：`POST /upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /thumbnail?path=...` 同时支持现有 Bearer `UPLOAD_TOKEN` 和 Cookie 会话；带 `Authorization` 头时只按 Bearer 校验，不回退 Cookie；Bearer 路径行为/状态码保持兼容。
 - 请求路径上禁止 `unwrap/expect`；畸形输入返回 4xx，建目录/写文件失败返回 500。
 - 保持上传上限：body ≤ 10 MiB、图片 ≤ 7 MiB、并发 ≤ 8、排队超时 2 秒（429）、body 读取超时 30 秒（408）。
 - 路径包含 `..` 或非法组件必须拒绝，避免路径穿越。

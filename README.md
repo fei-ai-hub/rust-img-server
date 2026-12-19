@@ -29,7 +29,7 @@
 | `RUST_IMG_SERVER_MEM_LIMIT` | Compose 内存限制 | `1g` |
 | `RUST_IMG_SERVER_CPUS` | Compose CPU 限制 | `2.0` |
 
-`POST /upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /thumbnails/*path` 同时支持原有 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）；现有 Bearer 调用方式保持不变。`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
+`POST /upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /thumbnail?path=...` 同时支持原有 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）；现有 Bearer 调用方式保持不变。`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
 
 `GET /uploads/*path` 默认原样返回上传文件与原始 `Content-Type`；仅当请求头显式包含 `Accept: image/webp`（q>0）且源文件为 png/jpg/jpeg 时，懒生成并缓存 WebP 返回，响应带 `Vary: Accept`（转换失败回退原图）。GIF 动图、已是 WebP 的文件以及 `*/*`、`image/webp;q=0` 等请求保持原文件行为。
 
@@ -56,7 +56,7 @@
 - 拖拽或选择多张图片依次上传（PNG / WebP / JPG / GIF，单张 ≤ 7 MiB）
 - 删除图片（带确认提示）；Cookie 会话收到 `401` 回到登录页，收到 `403 password_change_required` 进入强制改密页
 
-管理界面和静态资源已内嵌在二进制中，不需要额外的 Node 构建链或静态文件服务。静态页面本身公开但不包含图片数据；`GET /api/images`、`DELETE /api/images/*path`、`GET /thumbnails/*path` 同时支持会话 Cookie 和原有 Bearer token。`GET /api/images` 支持 `page`、`page_size`（默认 24，最大 100）和 `q` 路径搜索；不传任何分页/搜索参数时仍返回全部图片以兼容旧调用。删除只允许 `uploads/` 下的普通图片文件，拒绝路径穿越、目录和符号链接，并同步删除 SQLite 索引、缩略图和 WebP 缓存。租用/忘记密码时停止容器并删除状态目录中的 `auth.json` 即可重置为初始空密码。
+管理界面和静态资源已内嵌在二进制中，不需要额外的 Node 构建链或静态文件服务。静态页面本身公开但不包含图片数据；`GET /api/images`、`DELETE /api/images/*path`、`GET /thumbnail?path=...` 同时支持会话 Cookie 和原有 Bearer token。`GET /api/images` 支持 `page`、`page_size`（默认 24，最大 100）和 `q` 路径搜索；不传任何分页/搜索参数时仍返回全部图片以兼容旧调用。删除只允许 `uploads/` 下的普通图片文件，拒绝路径穿越、目录和符号链接，并同步删除 SQLite 索引、缩略图和 WebP 缓存。租用/忘记密码时停止容器并删除状态目录中的 `auth.json` 即可重置为初始空密码。
 
 SQLite 索引默认位于 `data/images.db`，缩略图缓存位于 `data/thumbnails/`，WebP 缓存位于 `data/webp/`（均随现有 `/opt/work/data` bind mount 持久化，可用上表环境变量覆盖）；启动时对账 `uploads/`，图片原文件仍只保存在 `uploads/`。
 
