@@ -234,6 +234,8 @@ def check_static_and_health():
     expect("id=\"login-form\"" in html, "index contains login form")
     expect("id=\"password-form\"" in html, "index contains password form")
     expect("UPLOAD_TOKEN" not in html, "index must not ask for static token")
+    expect("/assets/app.js?v=" in html, "index cache-busts app.js")
+    expect("/assets/app.css?v=" in html, "index cache-busts app.css")
     expect(
         "default-src 'self'" in response.header("Content-Security-Policy"),
         "index CSP header",

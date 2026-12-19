@@ -2535,8 +2535,8 @@ mod tests {
         );
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         let html = std::str::from_utf8(&body).unwrap();
-        assert!(html.contains("/assets/app.js"));
-        assert!(html.contains("/assets/app.css"));
+        assert!(html.contains("/assets/app.js?v="));
+        assert!(html.contains("/assets/app.css?v="));
         assert!(html.contains("id=\"image-grid\""));
         assert!(html.contains("id=\"login-form\""));
         assert!(html.contains("id=\"password-form\""));
