@@ -43,6 +43,25 @@
   const nextPageButton = document.getElementById("next-page");
   const pageInfo = document.getElementById("page-info");
   const pageSizeSelect = document.getElementById("page-size");
+  const apiKeysButton = document.getElementById("api-keys-button");
+  const apiKeysPanel = document.getElementById("api-keys-panel");
+  const apiKeysBackButton = document.getElementById("api-keys-back-button");
+  const apiKeysRefreshButton = document.getElementById("api-keys-refresh-button");
+  const apiKeysStatus = document.getElementById("api-keys-status");
+  const apiKeysStatusText = document.getElementById("api-keys-status-text");
+  const apiKeysError = document.getElementById("api-keys-error");
+  const apiKeyCreateForm = document.getElementById("api-key-create-form");
+  const apiKeyCreateSubmit = apiKeyCreateForm.querySelector("button[type='submit']");
+  const apiKeyNameInput = document.getElementById("api-key-name-input");
+  const apiKeyExpirySelect = document.getElementById("api-key-expiry-select");
+  const apiKeyCustomDaysField = document.getElementById("api-key-custom-days-field");
+  const apiKeyCustomDaysInput = document.getElementById("api-key-custom-days-input");
+  const apiKeyCreated = document.getElementById("api-key-created");
+  const apiKeyCreatedValue = document.getElementById("api-key-created-value");
+  const apiKeyCopyButton = document.getElementById("api-key-copy-button");
+  const apiKeyCount = document.getElementById("api-key-count");
+  const apiKeyEmpty = document.getElementById("api-key-empty");
+  const apiKeyList = document.getElementById("api-key-list");
 
   let csrfToken = "";
   let sessionUsername = "";
@@ -57,6 +76,8 @@
   let reloadQueued = false;
   let uploadBusy = false;
   let loading = false;
+  let apiKeys = [];
+  let apiKeysLoading = false;
 
   function showLoginError(message) {
     loginError.textContent = message || "";
@@ -72,7 +93,9 @@
     loginPanel.hidden = false;
     passwordPanel.hidden = true;
     managerPanel.hidden = true;
+    apiKeysPanel.hidden = true;
     sessionInfo.hidden = true;
+    apiKeysButton.hidden = true;
     showLoginError(message || "");
     showPasswordError("");
     if (!usernameInput.value) {
@@ -84,9 +107,12 @@
     loginPanel.hidden = true;
     passwordPanel.hidden = false;
     managerPanel.hidden = true;
+    apiKeysPanel.hidden = true;
     sessionInfo.hidden = false;
     refreshButton.hidden = forced;
+    apiKeysButton.hidden = true;
     changePasswordButton.hidden = forced;
+    clearCreatedApiKey();
     passwordCancelButton.hidden = forced;
     currentPasswordGroup.hidden = forced;
     passwordPanelTitle.textContent = forced ? "设置新密码" : "修改密码";
@@ -104,9 +130,26 @@
     loginPanel.hidden = true;
     passwordPanel.hidden = true;
     managerPanel.hidden = false;
+    apiKeysPanel.hidden = true;
     sessionInfo.hidden = false;
     refreshButton.hidden = false;
+    apiKeysButton.hidden = false;
     changePasswordButton.hidden = false;
+    clearCreatedApiKey();
+    setApiKeysStatus("");
+    clearApiKeysError();
+  }
+
+  function showApiKeysPanel() {
+    loginPanel.hidden = true;
+    passwordPanel.hidden = true;
+    managerPanel.hidden = true;
+    apiKeysPanel.hidden = false;
+    sessionInfo.hidden = false;
+    refreshButton.hidden = true;
+    apiKeysButton.hidden = false;
+    changePasswordButton.hidden = false;
+    clearApiKeysError();
   }
 
   function updateSession(info) {
@@ -140,6 +183,40 @@
     setStatus("");
     clearError();
     showPasswordError("");
+    apiKeys = [];
+    apiKeysLoading = false;
+    apiKeyList.replaceChildren();
+    apiKeyCount.textContent = "";
+    apiKeyEmpty.hidden = true;
+    apiKeyNameInput.value = "";
+    apiKeyExpirySelect.value = "90";
+    apiKeyCustomDaysField.hidden = true;
+    apiKeyCustomDaysInput.value = "30";
+    setApiKeysStatus("");
+    clearApiKeysError();
+    clearCreatedApiKey();
+    apiKeysPanel.hidden = true;
+    apiKeysButton.hidden = true;
+  }
+
+  function setApiKeysStatus(message) {
+    apiKeysStatusText.textContent = message || "";
+    apiKeysStatus.hidden = !message;
+  }
+
+  function showApiKeysError(message) {
+    apiKeysError.textContent = message || "";
+    apiKeysError.hidden = !message;
+  }
+
+  function clearApiKeysError() {
+    apiKeysError.textContent = "";
+    apiKeysError.hidden = true;
+  }
+
+  function clearCreatedApiKey() {
+    apiKeyCreatedValue.value = "";
+    apiKeyCreated.hidden = true;
   }
 
   function setStatus(message) {
@@ -191,6 +268,26 @@
       return "未知时间";
     }
     return new Date(seconds * 1000).toLocaleString("zh-CN", { hour12: false });
+  }
+
+  function formatOptionalTime(seconds, fallback) {
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      return fallback;
+    }
+    return formatTime(seconds);
+  }
+
+  function apiKeyStatusLabel(status) {
+    if (status === "active") {
+      return "有效";
+    }
+    if (status === "expired") {
+      return "已过期";
+    }
+    if (status === "revoked") {
+      return "已撤销";
+    }
+    return status || "未知";
   }
 
   function isSafeMethod(method) {
@@ -384,6 +481,128 @@
       emptyMessage.textContent = query ? "没有匹配的图片。" : "还没有上传图片。";
     }
     updatePagination();
+  }
+
+  function renderApiKeys() {
+    apiKeyList.replaceChildren();
+    apiKeyCount.textContent = apiKeys.length > 0 ? `共 ${apiKeys.length} 个` : "";
+    apiKeyEmpty.hidden = apiKeys.length > 0;
+    for (const item of apiKeys) {
+      const row = document.createElement("tr");
+
+      const nameCell = document.createElement("td");
+      nameCell.textContent = item.name || "";
+
+      const prefixCell = document.createElement("td");
+      prefixCell.className = "api-key-prefix";
+      prefixCell.textContent = item.prefix || "";
+
+      const createdCell = document.createElement("td");
+      createdCell.textContent = formatOptionalTime(item.created_at, "未知时间");
+
+      const expiresCell = document.createElement("td");
+      expiresCell.textContent = item.expires_at ? formatTime(item.expires_at) : "永不过期";
+
+      const lastUsedCell = document.createElement("td");
+      lastUsedCell.textContent = formatOptionalTime(item.last_used_at, "从未使用");
+
+      const statusCell = document.createElement("td");
+      const badge = document.createElement("span");
+      badge.className = `status-badge status-${item.status || "unknown"}`;
+      badge.textContent = apiKeyStatusLabel(item.status);
+      statusCell.appendChild(badge);
+
+      const actionsCell = document.createElement("td");
+      const actions = document.createElement("div");
+      actions.className = "key-actions";
+      if (item.status !== "revoked") {
+        const revokeButton = createButton("撤销", "secondary", async () => {
+          if (!window.confirm(`确定撤销 API Key「${item.name}」？撤销后使用该 Key 的请求会立即失败。`)) {
+            return;
+          }
+          revokeButton.disabled = true;
+          clearApiKeysError();
+          try {
+            const response = await apiFetch(
+              `/api/v2/api-keys/${encodeURIComponent(item.id)}/revoke`,
+              { method: "POST" }
+            );
+            if (await handleAuthStatus(response)) {
+              return;
+            }
+            if (!response.ok) {
+              throw new Error(`撤销失败（HTTP ${response.status}）`);
+            }
+            setApiKeysStatus(`已撤销 API Key：${item.name}`);
+            await loadApiKeys();
+          } catch (error) {
+            showApiKeysError(error instanceof Error ? error.message : "撤销失败");
+            revokeButton.disabled = false;
+          }
+        });
+        actions.appendChild(revokeButton);
+      }
+      const deleteButton = createButton("删除", "danger", async () => {
+        if (!window.confirm(`确定永久删除 API Key「${item.name}」？`)) {
+          return;
+        }
+        deleteButton.disabled = true;
+        clearApiKeysError();
+        try {
+          const response = await apiFetch(`/api/v2/api-keys/${encodeURIComponent(item.id)}`, {
+            method: "DELETE",
+          });
+          if (await handleAuthStatus(response)) {
+            return;
+          }
+          if (!response.ok) {
+            throw new Error(`删除失败（HTTP ${response.status}）`);
+          }
+          setApiKeysStatus(`已删除 API Key：${item.name}`);
+          await loadApiKeys();
+        } catch (error) {
+          showApiKeysError(error instanceof Error ? error.message : "删除失败");
+          deleteButton.disabled = false;
+        }
+      });
+      actions.appendChild(deleteButton);
+      actionsCell.appendChild(actions);
+
+      row.append(
+        nameCell,
+        prefixCell,
+        createdCell,
+        expiresCell,
+        lastUsedCell,
+        statusCell,
+        actionsCell
+      );
+      apiKeyList.appendChild(row);
+    }
+  }
+
+  async function loadApiKeys() {
+    if (apiKeysLoading) {
+      return;
+    }
+    apiKeysLoading = true;
+    clearApiKeysError();
+    try {
+      const response = await apiFetch("/api/v2/api-keys");
+      if (await handleAuthStatus(response)) {
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(`加载 API Keys 失败（HTTP ${response.status}）`);
+      }
+      const data = await response.json();
+      apiKeys = Array.isArray(data.items) ? data.items : [];
+      renderApiKeys();
+    } catch (error) {
+      showApiKeysError(error instanceof Error ? error.message : "加载 API Keys 失败");
+    } finally {
+      apiKeysLoading = false;
+    }
   }
 
   async function loadSession() {
@@ -700,9 +919,114 @@
     }
   });
 
+  apiKeysButton.addEventListener("click", () => {
+    if (!apiKeysPanel.hidden) {
+      return;
+    }
+    setStatus("");
+    clearError();
+    clearApiKeysError();
+    showApiKeysPanel();
+    loadApiKeys();
+  });
+
+  apiKeysBackButton.addEventListener("click", () => {
+    clearCreatedApiKey();
+    setApiKeysStatus("");
+    clearApiKeysError();
+    showManagerPanel();
+    loadImages();
+  });
+
+  apiKeysRefreshButton.addEventListener("click", () => {
+    clearApiKeysError();
+    loadApiKeys();
+  });
+
+  apiKeyExpirySelect.addEventListener("change", () => {
+    const custom = apiKeyExpirySelect.value === "custom";
+    apiKeyCustomDaysField.hidden = !custom;
+    if (custom) {
+      apiKeyCustomDaysInput.focus();
+    }
+  });
+
+  apiKeyCopyButton.addEventListener("click", async () => {
+    const value = apiKeyCreatedValue.value;
+    if (!value) {
+      return;
+    }
+    try {
+      await copyToClipboard(value);
+      setApiKeysStatus("已复制 API Key。");
+    } catch (error) {
+      showApiKeysError(error instanceof Error ? error.message : "复制失败");
+    }
+  });
+
+  apiKeyCreateForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    clearApiKeysError();
+    setApiKeysStatus("");
+    const name = apiKeyNameInput.value.trim();
+    if (!name) {
+      showApiKeysError("请输入 API Key 名称。");
+      return;
+    }
+    const expiry = apiKeyExpirySelect.value;
+    let expiresInDays = null;
+    if (expiry === "custom") {
+      const days = Number.parseInt(apiKeyCustomDaysInput.value, 10);
+      if (!Number.isInteger(days) || days < 1 || days > 3650) {
+        showApiKeysError("自定义天数必须是 1–3650 的整数。");
+        return;
+      }
+      expiresInDays = days;
+    } else if (expiry !== "never") {
+      expiresInDays = Number.parseInt(expiry, 10);
+    }
+    apiKeyCreateSubmit.disabled = true;
+    try {
+      const response = await apiFetch("/api/v2/api-keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, expires_in_days: expiresInDays }),
+      });
+      if (await handleAuthStatus(response)) {
+        return;
+      }
+      if (response.status === 400) {
+        showApiKeysError("名称或有效期不合法。");
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(`创建 API Key 失败（HTTP ${response.status}）`);
+      }
+      const data = await response.json();
+      const createdKey = typeof data.key === "string" ? data.key : "";
+      apiKeyCreatedValue.value = createdKey;
+      apiKeyCreated.hidden = !createdKey;
+      apiKeyNameInput.value = "";
+      apiKeyExpirySelect.value = "90";
+      apiKeyCustomDaysField.hidden = true;
+      apiKeyCustomDaysInput.value = "30";
+      setApiKeysStatus("API Key 创建成功，请立即复制保存。");
+      await loadApiKeys();
+    } catch (error) {
+      showApiKeysError(error instanceof Error ? error.message : "创建 API Key 失败");
+    } finally {
+      apiKeyCreateSubmit.disabled = false;
+    }
+  });
+
   logoutButton.addEventListener("click", logout);
 
   refreshButton.addEventListener("click", () => {
+    if (!apiKeysPanel.hidden) {
+      clearApiKeysError();
+      loadApiKeys();
+      return;
+    }
     setStatus("");
     loadImages();
   });

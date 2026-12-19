@@ -280,6 +280,15 @@ def check_static_and_health():
     expect("loadSession();" in js, "app.js invokes session bootstrap on load")
     expect("page_size" in js, "app.js sends pagination parameters")
     expect('id="pagination"' in html, "index contains pagination controls")
+    expect('id="api-keys-panel"' in html, "index contains API keys panel")
+    expect('id="api-key-create-form"' in html, "index contains API key create form")
+    expect('value="90"' in html and 'value="180"' in html and 'value="360"' in html, "index contains API key preset expiry options")
+    expect('value="never"' in html and 'value="custom"' in html, "index contains never/custom expiry options")
+    expect("最近使用" in html, "index shows API key last used column")
+    expect("/api/v2/api-keys" in js, "app.js uses API key management API")
+    expect("expires_in_days" in js, "app.js sends API key expiry option")
+    expect("last_used_at" in js, "app.js renders API key last used time")
+    expect("innerHTML" not in js, "app.js avoids innerHTML")
 
     response = client.request("GET", "/assets/app.css")
     expect_status(response, 200, "app.css")
@@ -892,6 +901,172 @@ def check_login_after_password_change_and_logout():
     expect_status(response, 401, "logged-out session rejected")
 
 
+def check_api_key_management():
+    client = Client()
+    response = login(client, "admin", "newpass123")
+    expect_status(response, 200, "login for API key management")
+    csrf = response.json()["csrf_token"]
+
+    bearer = Client()
+    response = bearer.request(
+        "GET", "/api/v2/api-keys", auth=f"Bearer {UPLOAD_TOKEN}"
+    )
+    expect_status(response, 401, "static Bearer token cannot manage API keys")
+
+    response = client.request("GET", "/api/v2/api-keys")
+    expect_status(response, 200, "list API keys")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "API key management is private no-store",
+    )
+    before_ids = {item["id"] for item in response.json()["items"]}
+
+    response = client.request(
+        "POST",
+        "/api/v2/api-keys",
+        {"name": "e2e-key", "expires_in_days": 90},
+    )
+    expect_status(response, 403, "API key create requires CSRF")
+
+    response = client.request(
+        "POST",
+        "/api/v2/api-keys",
+        {"name": " e2e-key ", "expires_in_days": 90},
+        csrf=csrf,
+    )
+    expect_status(response, 201, "create API key")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "API key create response is private no-store",
+    )
+    created = response.json()
+    key = created["key"]
+    item = created["item"]
+    key_id = item["id"]
+    expect(key.startswith("ris_") and len(key) == 68, "API key format")
+    expect(item["name"] == "e2e-key", "API key name trimmed")
+    expect(item["status"] == "active", "new API key active")
+    expect(item["prefix"] == key[:12], "API key prefix stored")
+    expect(
+        item["expires_at"] == item["created_at"] + 90 * 86400,
+        "API key 90 day expiry",
+    )
+    expect(item["last_used_at"] is None, "new API key never used")
+
+    response = client.request("GET", "/api/v2/api-keys")
+    expect_status(response, 200, "list API keys after create")
+    entry = next(i for i in response.json()["items"] if i["id"] == key_id)
+    expect("key" not in entry and "key_hash" not in entry, "API key list hides secrets")
+    expect(entry["prefix"] == item["prefix"], "API key list prefix")
+
+    key_client = Client()
+    png = make_png(2, 2)
+    response = key_client.request(
+        "POST",
+        "/api/v2/images",
+        png,
+        headers={"Content-Type": "image/png"},
+        auth=f"Bearer {key}",
+    )
+    expect_status(response, 201, "API key can upload v2 image")
+    uploaded_id = response.json()["id"]
+    response = key_client.request(
+        "GET", "/api/v2/images?page=1&page_size=24", auth=f"Bearer {key}"
+    )
+    expect_status(response, 200, "API key can list v2 images")
+    response = key_client.request(
+        "DELETE", f"/api/v2/images/{uploaded_id}", auth=f"Bearer {key}"
+    )
+    expect_status(response, 204, "API key can delete v2 image")
+
+    response = client.request("GET", "/api/v2/api-keys")
+    updated = next(i for i in response.json()["items"] if i["id"] == key_id)
+    expect(updated["last_used_at"] is not None, "API key last_used_at updated")
+
+    extra_ids = []
+    for label, days, expected in [
+        ("never", None, None),
+        ("custom7", 7, 7 * 86400),
+        ("d180", 180, 180 * 86400),
+        ("d360", 360, 360 * 86400),
+    ]:
+        response = client.request(
+            "POST",
+            "/api/v2/api-keys",
+            {"name": f"e2e-{label}", "expires_in_days": days},
+            csrf=csrf,
+        )
+        expect_status(response, 201, f"create API key {label}")
+        extra = response.json()["item"]
+        extra_ids.append(extra["id"])
+        if expected is None:
+            expect(extra["expires_at"] is None, "never-expiring API key")
+        else:
+            expect(
+                extra["expires_at"] == extra["created_at"] + expected,
+                f"API key {label} expiry",
+            )
+
+    for bad in [
+        {"name": "", "expires_in_days": 90},
+        {"name": "bad", "expires_in_days": 0},
+        {"name": "bad", "expires_in_days": 3651},
+        {"name": "bad", "expires_in_days": 7, "extra": 1},
+    ]:
+        response = client.request("POST", "/api/v2/api-keys", bad, csrf=csrf)
+        expect_status(response, 400, f"invalid API key create rejected: {bad}")
+        expect(
+            response.header("Cache-Control") == "private, no-store",
+            "invalid API key create is private no-store",
+        )
+
+    for extra_id in extra_ids:
+        response = client.request(
+            "DELETE", f"/api/v2/api-keys/{extra_id}", csrf=csrf
+        )
+        expect_status(response, 204, "delete extra API key")
+
+    response = client.request(
+        "POST", "/api/v2/api-keys", {"name": "e2e-revoke", "expires_in_days": None}, csrf=csrf
+    )
+    expect_status(response, 201, "create API key to revoke")
+    revoke_created = response.json()
+    revoke_key = revoke_created["key"]
+    revoke_id = revoke_created["item"]["id"]
+    response = client.request("POST", f"/api/v2/api-keys/{revoke_id}/revoke")
+    expect_status(response, 403, "API key revoke requires CSRF")
+    response = client.request(
+        "POST", f"/api/v2/api-keys/{revoke_id}/revoke", csrf=csrf
+    )
+    expect_status(response, 200, "revoke API key")
+    expect(response.json()["status"] == "revoked", "revoked API key status")
+    response = key_client.request(
+        "GET", "/api/v2/images?page=1&page_size=24", auth=f"Bearer {revoke_key}"
+    )
+    expect_status(response, 401, "revoked API key rejected")
+    expect(
+        response.header("WWW-Authenticate") == "Bearer",
+        "revoked API key advertises Bearer",
+    )
+    response = client.request(
+        "POST", f"/api/v2/api-keys/{revoke_id}/revoke", csrf=csrf
+    )
+    expect_status(response, 200, "revoke API key idempotent")
+    expect(response.json()["status"] == "revoked", "revoke remains revoked")
+    response = client.request(
+        "DELETE", f"/api/v2/api-keys/{revoke_id}", csrf=csrf
+    )
+    expect_status(response, 204, "delete revoked API key")
+    response = client.request(
+        "DELETE", f"/api/v2/api-keys/{revoke_id}", csrf=csrf
+    )
+    expect_status(response, 404, "delete missing API key is 404")
+    response = client.request(
+        "POST", "/api/v2/api-keys/0123456789abcdef0123456789abcdef/revoke", csrf=csrf
+    )
+    expect_status(response, 404, "revoke missing API key is 404")
+    return key_id, key
+
 def check_login_rate_limit():
     client = Client()
     for attempt in range(10):
@@ -903,7 +1078,14 @@ def check_login_rate_limit():
 
 
 def check_restart_persistence(
-    binary, workdir, auth_file, retained_rel, persisted_id, persisted_path
+    binary,
+    workdir,
+    auth_file,
+    retained_rel,
+    persisted_id,
+    persisted_path,
+    persisted_api_key_id,
+    persisted_api_key,
 ):
     expect(
         (workdir / "data" / "images.db").is_file(),
@@ -916,6 +1098,10 @@ def check_restart_persistence(
     expect(
         any((workdir / "data" / "webp").rglob("*.webp")),
         "webp cache stored under data/webp",
+    )
+    expect(
+        (workdir / "data" / "api_keys.json").is_file(),
+        "api key state stored under data/api_keys.json",
     )
     server = Server(binary, workdir, auth_file)
     try:
@@ -989,6 +1175,25 @@ def check_restart_persistence(
             response.header("Content-Type") == "image/png",
             "v2 original content type after restart",
         )
+        response = session.request("GET", "/api/v2/api-keys")
+        expect_status(response, 200, "API key list after restart")
+        api_key_item = next(
+            item
+            for item in response.json()["items"]
+            if item["id"] == persisted_api_key_id
+        )
+        expect(api_key_item["status"] == "active", "API key status survives restart")
+        expect(
+            api_key_item["last_used_at"] is not None,
+            "API key last_used_at survives restart",
+        )
+        key_client = Client()
+        response = key_client.request(
+            "GET",
+            "/api/v2/images?page=1&page_size=24",
+            auth=f"Bearer {persisted_api_key}",
+        )
+        expect_status(response, 200, "API key authenticates after restart")
     finally:
         server.stop()
 
@@ -1056,6 +1261,7 @@ def main():
             retained_rel = check_bearer_compatibility_and_images(client, csrf)
             check_login_after_password_change_and_logout()
             _session, persisted_id, persisted_path = check_pagination_thumbnails_and_webp()
+            persisted_api_key_id, persisted_api_key = check_api_key_management()
             check_login_rate_limit()
         except Exception:
             print("server log:\n" + server.logs(), file=sys.stderr)
@@ -1063,7 +1269,14 @@ def main():
         finally:
             server.stop()
         check_restart_persistence(
-            binary, workdir, auth_file, retained_rel, persisted_id, persisted_path
+            binary,
+            workdir,
+            auth_file,
+            retained_rel,
+            persisted_id,
+            persisted_path,
+            persisted_api_key_id,
+            persisted_api_key,
         )
         check_corrupt_state_fails_fast(binary)
 

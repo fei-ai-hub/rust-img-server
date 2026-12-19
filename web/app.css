@@ -447,3 +447,121 @@ input:focus {
   background: var(--surface);
   color: var(--text);
 }
+
+.api-key-toolbar {
+  margin-bottom: 1rem;
+}
+
+input[type="number"],
+select {
+  width: 100%;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+input[type="number"]:focus,
+select:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 20%, transparent);
+  outline: none;
+}
+
+.api-key-create,
+.api-key-created {
+  margin-bottom: 1rem;
+}
+
+.api-key-create h2,
+.api-key-created h2 {
+  margin-top: 0;
+  font-size: 1.1rem;
+}
+
+.api-key-create .field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin-bottom: 0.85rem;
+}
+
+.api-key-create label {
+  font-weight: 600;
+}
+
+.api-key-create .button {
+  align-self: flex-start;
+}
+
+.api-key-created .token-row {
+  margin-top: 0.75rem;
+}
+
+.table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.api-key-table {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 780px;
+}
+
+.api-key-table th,
+.api-key-table td {
+  padding: 0.7rem 0.85rem;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+  font-size: 0.88rem;
+}
+
+.api-key-table th {
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.api-key-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.api-key-prefix {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.status-badge {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.status-active {
+  color: #17643a;
+  background: color-mix(in srgb, #1f9d55 18%, var(--surface));
+}
+
+.status-expired {
+  color: #8a5a00;
+  background: color-mix(in srgb, #d98a00 18%, var(--surface));
+}
+
+.status-revoked {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 15%, var(--surface));
+}
+
+.key-actions {
+  display: flex;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
