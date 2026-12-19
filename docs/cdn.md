@@ -36,7 +36,7 @@
 2. **鉴权泄漏**：Nginx `proxy_cache` 默认按 URL 缓存，不看 `Authorization`、Cookie 会话或 CSRF，容易缓存已鉴权的 `200` 响应并返回给未鉴权请求。
 3. **缓存状态混淆**：Nginx 常添加 `X-Cache: HIT`，而 EdgeOne 自带 `EO-Cache-Status`；两者不一致时很难判断缓存发生在哪一层。
 4. **WebP 协商串缓存**：Nginx 默认不会按 `Vary: Accept` 区分缓存对象，可能把 WebP 和原图混用。
-5. **响应头被改写**：Nginx 若额外 `add_header Cache-Control` / `more_set_headers`，可能给响应统一插入 `no-cache`，导致 `/uploads/*` 无法被 CDN 缓存。
+5. **响应头被改写**：Nginx/OpenResty 若配置了 `add_header Cache-Control`、`more_set_headers`、`expires -1` 或 Lua `header_filter_by_lua*` 改写 `Cache-Control`，可能给响应统一插入 `no-cache`，导致 `/uploads/*` 无法被 CDN 缓存。禁用 Nginx 自身缓存请用 `proxy_cache off`，不要用 `expires -1` 或添加 `Cache-Control: no-cache` 代替。
 
 ### 正确做法
 
@@ -63,7 +63,9 @@
 检查源站是否存在反代缓存：
 
 ```bash
-nginx -T | grep -nE 'proxy_cache|proxy_cache_path|proxy_cache_key|proxy_cache_bypass|proxy_no_cache|proxy_ignore_headers|add_header Cache-Control|more_set_headers|x-cache'
+nginx -T | grep -nE 'proxy_cache|proxy_cache_path|proxy_cache_key|proxy_cache_bypass|proxy_no_cache|proxy_ignore_headers|add_header|expires|more_set_headers|header_filter_by_lua|body_filter_by_lua|Cache-Control|x-cache'
+# OpenResty 如使用独立 Lua 文件，也搜索：
+grep -RInE 'Cache-Control|no-cache|X-Cache|proxy_cache|ngx\.header' /etc/nginx /etc/openresty /usr/local/openresty 2>/dev/null
 ```
 
 故障特征：域名响应同时出现 `EO-Cache-Status: MISS` 和 `X-Cache: HIT`，或鉴权 `200` 响应被未鉴权请求复用，或 `/uploads/*` 响应被插入 `no-cache`，优先排查 Nginx/反代层缓存及响应头改写。
