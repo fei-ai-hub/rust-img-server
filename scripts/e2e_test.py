@@ -13,6 +13,7 @@ import base64
 import json
 import os
 import shutil
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from urllib.parse import quote
 HOST = "127.0.0.1"
 PORT = 3000
 UPLOAD_TOKEN = "e2e-secret"
+LEGACY_ALIAS_PATH = "img/2021/06/16/20210616171819.image"
 CHECK_COUNT = 0
 
 
@@ -1068,6 +1070,159 @@ def check_api_key_management():
     expect_status(response, 404, "revoke missing API key is 404")
     return key_id, key
 
+
+def check_legacy_path_resolver(workdir, image_id, image_path, api_key):
+    db_path = Path(workdir) / "data" / "images.db"
+    with sqlite3.connect(str(db_path), timeout=5) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO legacy_image_aliases(legacy_path, image_id) VALUES (?, ?)",
+            (LEGACY_ALIAS_PATH, image_id),
+        )
+        conn.commit()
+
+    client = Client()
+    canonical_query = f"/api/v2/images/resolve?path={quote(image_path, safe='')}"
+    response = client.request("GET", canonical_query)
+    expect_status(response, 401, "legacy resolver requires auth")
+    expect(
+        response.header("WWW-Authenticate") == "Bearer",
+        "legacy resolver auth error advertises Bearer",
+    )
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "legacy resolver auth error is private no-store",
+    )
+    expect(
+        image_id.encode() not in response.body,
+        "unauthenticated legacy resolver does not leak data",
+    )
+
+    response = client.request("GET", canonical_query, auth="Bearer wrong-token")
+    expect_status(response, 401, "legacy resolver rejects wrong token")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "legacy resolver wrong token is private no-store",
+    )
+
+    response = client.request("GET", canonical_query, auth=f"Bearer {UPLOAD_TOKEN}")
+    expect_status(response, 200, "legacy resolver resolves canonical path")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "legacy resolver success is private no-store",
+    )
+    expect(
+        response.header("Content-Type") == "application/json",
+        "legacy resolver returns JSON",
+    )
+    payload = response.json()
+    expect(payload["legacy_path"] == image_path, "resolver legacy_path")
+    expect(payload["legacy_uri"] == "/uploads/" + image_path, "resolver legacy_uri")
+    expect(payload["path"] == image_path, "resolver canonical path")
+    expect(payload["id"] == image_id, "resolver id")
+    expect(payload["url"] == "/i/" + image_id, "resolver url")
+    expect(payload["content_type"] == "image/png", "resolver content_type")
+    expect(
+        payload["urls"]
+        == {"png": f"/i/{image_id}.png", "webp": f"/i/{image_id}.webp"},
+        "resolver suffixed URLs",
+    )
+
+    for raw_path in [
+        "/uploads/" + image_path,
+        "uploads/" + image_path,
+        "https://pic.feilewu.cn/uploads/" + image_path,
+    ]:
+        response = client.request(
+            "GET",
+            f"/api/v2/images/resolve?path={quote(raw_path, safe='')}",
+            auth=f"Bearer {UPLOAD_TOKEN}",
+        )
+        expect_status(response, 200, f"legacy resolver accepts {raw_path}")
+        expect(response.json()["id"] == image_id, f"legacy resolver normalized {raw_path}")
+        expect(
+            response.json()["legacy_path"] == image_path,
+            f"legacy resolver legacy_path normalized {raw_path}",
+        )
+
+    alias_query = f"/api/v2/images/resolve?path={quote(LEGACY_ALIAS_PATH, safe='')}"
+    response = client.request("GET", alias_query, auth=f"Bearer {api_key}")
+    expect_status(response, 200, "legacy resolver accepts API key")
+    aliased = response.json()
+    expect(aliased["legacy_path"] == LEGACY_ALIAS_PATH, "resolver alias legacy_path")
+    expect(
+        aliased["legacy_uri"] == "/uploads/" + LEGACY_ALIAS_PATH,
+        "resolver alias legacy_uri",
+    )
+    expect(aliased["path"] == image_path, "resolver alias canonical path")
+    expect(aliased["id"] == image_id, "resolver alias maps to image id")
+    expect(aliased["url"] == "/i/" + image_id, "resolver alias maps to new url")
+    expect(
+        aliased["urls"]
+        == {"png": f"/i/{image_id}.png", "webp": f"/i/{image_id}.webp"},
+        "resolver alias suffixed URLs",
+    )
+
+    session = Client()
+    response = login(session, "admin", "newpass123")
+    expect_status(response, 200, "login for legacy resolver session check")
+    response = session.request("GET", alias_query)
+    expect_status(response, 200, "legacy resolver accepts session cookie")
+
+    for uri, expected, label in [
+        ("/api/v2/images/resolve", 400, "missing legacy resolver path"),
+        (
+            f"/api/v2/images/resolve?path={quote('../Cargo.toml', safe='')}",
+            400,
+            "traversal legacy resolver path",
+        ),
+        (
+            f"/api/v2/images/resolve?path={quote('/other/foo.png', safe='')}",
+            400,
+            "non-uploads legacy resolver path",
+        ),
+        (
+            f"/api/v2/images/resolve?path={quote('img/missing.image', safe='')}",
+            404,
+            "unindexed legacy resolver path",
+        ),
+    ]:
+        response = session.request("GET", uri)
+        expect_status(response, expected, label)
+        expect(
+            response.header("Cache-Control") == "private, no-store",
+            f"{label} is private no-store",
+        )
+
+    response = session.request(
+        "GET",
+        f"/api/v2/images/resolve?path={quote('img/orphan.image', safe='')}",
+    )
+    expect_status(response, 404, "alias lookup fails without matching image")
+
+    temp_client = Client()
+    temp_id, _, _, _ = upload_png(temp_client, 2, 2)
+    deleted_alias = "img/legacy-delete.image"
+    with sqlite3.connect(str(db_path), timeout=5) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO legacy_image_aliases(legacy_path, image_id) VALUES (?, ?)",
+            (deleted_alias, temp_id),
+        )
+        conn.commit()
+    deleted_query = f"/api/v2/images/resolve?path={quote(deleted_alias, safe='')}"
+    response = temp_client.request(
+        "GET", deleted_query, auth=f"Bearer {UPLOAD_TOKEN}"
+    )
+    expect_status(response, 200, "alias resolves before image delete")
+    response = temp_client.request(
+        "DELETE", f"/api/v2/images/{temp_id}", auth=f"Bearer {UPLOAD_TOKEN}"
+    )
+    expect_status(response, 204, "delete image for alias cleanup check")
+    response = temp_client.request(
+        "GET", deleted_query, auth=f"Bearer {UPLOAD_TOKEN}"
+    )
+    expect_status(response, 404, "alias lookup fails after image delete")
+
+
 def check_login_rate_limit():
     client = Client()
     for attempt in range(10):
@@ -1142,6 +1297,30 @@ def check_restart_persistence(
             "v2 sqlite index survives restart",
         )
         response = session.request(
+            "GET",
+            f"/api/v2/images/resolve?path={quote(persisted_path, safe='')}",
+        )
+        expect_status(response, 200, "legacy resolver canonical path after restart")
+        payload = response.json()
+        expect(
+            payload["id"] == persisted_id
+            and payload["path"] == persisted_path
+            and payload["url"] == f"/i/{persisted_id}",
+            "legacy resolver canonical mapping survives restart",
+        )
+        response = session.request(
+            "GET",
+            f"/api/v2/images/resolve?path={quote(LEGACY_ALIAS_PATH, safe='')}",
+        )
+        expect_status(response, 200, "legacy resolver alias after restart")
+        payload = response.json()
+        expect(
+            payload["id"] == persisted_id
+            and payload["path"] == persisted_path
+            and payload["legacy_path"] == LEGACY_ALIAS_PATH,
+            "legacy resolver alias survives restart",
+        )
+        response = session.request(
             "GET", f"/api/v2/images/{persisted_id}/thumbnail"
         )
         expect_status(response, 200, "v2 thumbnail available after restart")
@@ -1195,6 +1374,12 @@ def check_restart_persistence(
             auth=f"Bearer {persisted_api_key}",
         )
         expect_status(response, 200, "API key authenticates after restart")
+        response = key_client.request(
+            "GET",
+            f"/api/v2/images/resolve?path={quote(persisted_path, safe='')}",
+            auth=f"Bearer {persisted_api_key}",
+        )
+        expect_status(response, 200, "API key authenticates legacy resolver after restart")
     finally:
         server.stop()
 
@@ -1263,6 +1448,9 @@ def main():
             check_login_after_password_change_and_logout()
             _session, persisted_id, persisted_path = check_pagination_thumbnails_and_webp()
             persisted_api_key_id, persisted_api_key = check_api_key_management()
+            check_legacy_path_resolver(
+                workdir, persisted_id, persisted_path, persisted_api_key
+            )
             check_login_rate_limit()
         except Exception:
             print("server log:\n" + server.logs(), file=sys.stderr)

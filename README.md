@@ -4,7 +4,7 @@
 
 当前版本：`v1.9.0`。
 
-一个 Rust/axum 图片上传与读取服务（代码按职责拆分在 `src/` 模块中）：新上传接口 `POST /api/v2/images` 校验 token/会话后接收原始二进制图片并落盘；公开统一入口 `GET /i/{id}` 不带扩展名，按源图格式与 `Accept` 返回 `302` 重定向到可被 CDN 缓存的带后缀 URL（`/i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif`）；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
+一个 Rust/axum 图片上传与读取服务（代码按职责拆分在 `src/` 模块中）：新上传接口 `POST /api/v2/images` 校验 token/会话后接收原始二进制图片并落盘；公开统一入口 `GET /i/{id}` 不带扩展名，按源图格式与 `Accept` 返回 `302` 重定向到可被 CDN 缓存的带后缀 URL（`/i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif`）；临时迁移接口 `GET /api/v2/images/resolve?path=...` 仅从 SQLite 把旧 `/uploads/*` 路径解析为新 `/i/{id}` 地址；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
 
 - 接口参考：[docs/api.md](docs/api.md)
 - CDN 与接口缓存分类：[docs/cdn.md](docs/cdn.md)
@@ -31,7 +31,7 @@
 | `RUST_IMG_SERVER_MEM_LIMIT` | Compose 内存限制 | `1g` |
 | `RUST_IMG_SERVER_CPUS` | Compose CPU 限制 | `2.0` |
 
-新管理 API `POST /api/v2/images`、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 同时支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）；Bearer token 可以是静态 `UPLOAD_TOKEN`/`UPLOAD_TOKEN_FILE`，也可以是有效的可管理 API Key。API Key 管理接口 `/api/v2/api-keys*` 只接受管理员会话 Cookie 并校验 CSRF。旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结；`POST /upload` 为旧兼容别名，`GET /thumbnail?path=...` 以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
+新管理 API `POST /api/v2/images`、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 同时支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）；Bearer token 可以是静态 `UPLOAD_TOKEN`/`UPLOAD_TOKEN_FILE`，也可以是有效的可管理 API Key。临时迁移接口 `GET /api/v2/images/resolve?path=<旧路径或旧URL>` 沿用同一鉴权，只查 SQLite（`images.path` 与临时 `legacy_image_aliases` 表）返回新 `/i/{id}`/带后缀链接，不做磁盘兜底，迁移完成后与旧接口一起移除。API Key 管理接口 `/api/v2/api-keys*` 只接受管理员会话 Cookie 并校验 CSRF。旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结；`POST /upload` 为旧兼容别名，`GET /thumbnail?path=...` 以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
 
 ### CDN 缓存分类
 
@@ -71,7 +71,7 @@
 
 管理界面和静态资源已内嵌在二进制中，不需要额外的 Node 构建链或静态文件服务。静态页面本身公开但不包含图片数据；管理界面使用 `/api/v2/images` 系列接口（缩略图、上传、删除、分页搜索）和 `/i/{id}` 图片链接，同时保留旧 `/api/*` 接口供迁移期已有调用使用。旧 `GET /api/images` 支持 `page`、`page_size`（默认 24，最大 100）和 `q` 路径搜索，不传分页/搜索参数时仍返回全量以兼容旧调用，并返回 `id`/`url` 映射字段。删除只允许 `uploads/` 下的普通图片文件，拒绝路径穿越、目录和符号链接，并同步删除 SQLite 索引、缩略图和 WebP 缓存。租用/忘记密码时停止容器并删除状态目录中的 `auth.json` 即可重置为初始空密码。
 
-SQLite 索引默认位于 `data/images.db`，缩略图缓存位于 `data/thumbnails/`，WebP 缓存位于 `data/webp/`，API Key 状态位于 `data/api_keys.json`（均随现有 `/opt/work/data` bind mount 持久化，可用上表环境变量覆盖）；启动时对账 `uploads/`，图片原文件仍只保存在 `uploads/`。
+SQLite 索引默认位于 `data/images.db`，缩略图缓存位于 `data/thumbnails/`，WebP 缓存位于 `data/webp/`，API Key 状态位于 `data/api_keys.json`（均随现有 `/opt/work/data` bind mount 持久化，可用上表环境变量覆盖）；启动时对账 `uploads/`，图片原文件仍只保存在 `uploads/`。临时别名表保存在 `images.db` 的 `legacy_image_aliases` 表中，仅用于旧路径解析，随临时接口一起移除。
 
 ## 快速开始（Docker Compose + GHCR）
 

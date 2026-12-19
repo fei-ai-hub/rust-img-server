@@ -20,6 +20,7 @@
 ## 鉴权
 
 - 新管理 API 使用 `/api/v2/images*`：`POST /api/v2/images`（二进制上传）、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`；旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结，二者都支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（详见“会话与账户”）。
+- 临时迁移接口 `GET /api/v2/images/resolve?path=<旧路径或旧URL>` 仅从 SQLite 解析旧 `/uploads/*` 路径到新 `/i/{id}` 地址、ID 和带后缀链接；不扫描磁盘，迁移完成后与旧接口一起移除。
 - Bearer token 可以是静态 `UPLOAD_TOKEN`/`UPLOAD_TOKEN_FILE`，也可以是 `/api/v2/api-keys` 创建的有效 API Key（格式 `ris_` + 64 位十六进制）；过期、已撤销、无效 Key 或非 Bearer 方案返回 `401` 并带 `WWW-Authenticate: Bearer`。API Key 与静态 token 拥有相同的业务接口权限。
 - `/api/v2/api-keys*` 只接受有效管理员会话 Cookie（`must_change_password=false`），非安全方法必须携带 `X-CSRF-Token`；带 `Authorization` 头或使用 Bearer/API Key 访问返回 `401`，未改密会话返回 `403 {"error":"password_change_required"}`。
 - 兼容别名：`POST /upload` 等价于 `POST /api/upload`；`GET /thumbnail?path=...` 返回 `307` 到 `/api/thumbnail?path=...`；旧 `/thumbnails/*path` 已移除（`404`）。
@@ -28,7 +29,7 @@
 - 会话处于 `must_change_password=true` 时，访问 `/api/*` 业务接口（含 `/api/v2/images*`、`GET /api/images`、`DELETE /api/images/*path`、`POST /api/upload` 及 `/upload` 别名）返回 `403` 和 `{"error":"password_change_required"}`。
 - 所有 `/api/*` 响应（含错误响应）均带 `Cache-Control: private, no-store`；`/healthz`、`/readyz` 带 `Cache-Control: no-store`。
 - `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
-- 元数据索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存默认 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存默认 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖），API Key 状态默认 `data/api_keys.json`（`RUST_IMG_SERVER_API_KEYS_FILE` 覆盖，权限 `0600`）；这些文件不属于公开上传目录。
+- 元数据索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存默认 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存默认 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖），API Key 状态默认 `data/api_keys.json`（`RUST_IMG_SERVER_API_KEYS_FILE` 覆盖，权限 `0600`）；这些文件不属于公开上传目录。SQLite 中临时别名表 `legacy_image_aliases` 仅服务临时旧路径解析接口，随接口一起删除。
 
 
 ## 会话与账户
@@ -366,6 +367,39 @@ Content-Type: application/json
 ```
 
 错误响应：`400`（分页参数非法）、`401`（鉴权失败）、`500`（索引失败）。
+
+### `GET /api/v2/images/resolve?path=<旧路径或旧URL>`（临时迁移接口）
+
+需要 `Authorization: Bearer <token>` 或有效会话 Cookie；仅从 SQLite 解析旧 `/uploads/*` 路径，**不扫描磁盘、不对未入 SQLite 的文件兜底**。迁移完成后与本接口一起移除别名表和旧接口。
+
+- `path` 必填，接受以下形式并规范化到相对 `uploads/` 路径：
+  - `img/2021/06/16/20210616171819.image`
+  - `/uploads/img/2021/06/16/20210616171819.image`
+  - `uploads/img/2021/06/16/20210616171819.image`
+  - `https://pic.feilewu.cn/uploads/img/2021/06/16/20210616171819.image`（取 URL path）
+- 去除首尾空白；拒绝空值、`..`、NUL、非 `/uploads/` 绝对路径及非法路径组件。
+- 查询顺序：先匹配 `images.path`，再通过临时表 `legacy_image_aliases(legacy_path, image_id)` 关联 `images.id`（供 7 张改名图片等旧路径别名使用）。
+
+成功响应 `200 OK`（`Cache-Control: private, no-store`）：
+
+```json
+{
+  "legacy_path": "img/2021/06/16/20210616171819.image",
+  "legacy_uri": "/uploads/img/2021/06/16/20210616171819.image",
+  "path": "img/2021/06/16/20210616171819.png",
+  "id": "0123456789abcdef0123456789abcdef",
+  "url": "/i/0123456789abcdef0123456789abcdef",
+  "content_type": "image/png",
+  "urls": {
+    "png": "/i/0123456789abcdef0123456789abcdef.png",
+    "webp": "/i/0123456789abcdef0123456789abcdef.webp"
+  }
+}
+```
+
+- `path` 为 SQLite 中的规范路径；`legacy_path`/`legacy_uri` 为本次查询的旧路径。
+- `urls` 按实际 MIME 返回可用带后缀链接：PNG 为 `png`/`webp`；JPEG 为 `jpg`/`jpeg`/`webp`；WebP 为 `webp`；GIF 为 `gif`。
+- 错误响应：`400`（缺少/空 `path` 或路径非法）、`401`（鉴权失败，带 `WWW-Authenticate: Bearer`）、`403`（未改密会话）、`404`（未入 SQLite 或不存在）、`500`（查询/元数据失败）；所有错误响应保持 `private, no-store`。
 
 ### `DELETE /api/v2/images/{id}`
 

@@ -132,7 +132,7 @@ docker compose start rust-img-server
 - **本方案不需要为 `/i/*` 新增 EdgeOne 规则**：EdgeOne 默认缓存策略只对 `200/206` 应用缓存规则、`302` 等状态码不缓存，且识别 `Cache-Control: no-store`/`max-age`；即使站点已有“忽略源站 `Cache-Control`、强制缓存 200 GET”规则（当前生产域名即如此），`302` 也不会缓存，`/i/{id}.{ext}` 的 `200 + immutable` 按 URL 缓存，WebP 通过 `302 → /i/{id}.webp` 走 CDN。前提是没有覆盖 `/i/*` 的不缓存/强制缓存规则；**现有 `/api/*`、`/thumbnail` 不缓存规则必须继续保留**，不能依赖源站 `private, no-store` 去对抗强制缓存 200 规则，否则已鉴权响应可能被边缘缓存并泄露给未鉴权访问。EdgeOne 免费版可用（按 URL 缓存，不依赖请求头 Cache Key）。
 - 排查时注意区分：`EO-Cache-Status` 是 EdgeOne 缓存状态，`X-Cache` 往往来自 Nginx/OpenResty 反代缓存；`EO-Cache-Status: MISS` 同时出现 `X-Cache: HIT` 基本可确定存在上游反代缓存。
 - EdgeOne 推荐规则、旧路径迁移和自检命令见 [docs/cdn.md](cdn.md)；每次发布后确认 `/` 已刷新到新的 `?v=` 静态资源版本。
-- 升级到 v2 版本时启动会对现有 `data/images.db` 自动执行增量列迁移/回填（`id`/`mime`/宽高），升级前仍按流程备份 `uploads` 与 `data`；旧 `/uploads/*path` 在迁移期只返回原图字节，旧接口需等业务迁移完成后再移除。
+- 升级到 v2 版本时启动会对现有 `data/images.db` 自动执行增量列迁移/回填（`id`/`mime`/宽高）并创建临时表 `legacy_image_aliases`（仅服务临时旧路径解析接口），升级前仍按流程备份 `uploads` 与 `data`；旧 `/uploads/*path` 在迁移期只返回原图字节，旧接口和临时解析接口/别名表需等业务迁移完成后再移除。
 - **升级后清理 CDN `/i/*` 旧缓存并确认规则**：旧版 `/i/{id}` 可能已缓存 `200` 响应（含旧的按 `Accept` 协商内容或原图）；部署后必须清一次 `/i/*` 缓存，移除旧的 `/i/*` 缓存规则，确认 `/i/{id}` 返回 `302 + no-store`、`/i/{id}.{ext}` 返回 `200 + immutable` 并由 CDN 缓存；同时确认 `/api/*` 与 `/thumbnail` 不缓存规则仍生效。
 
 ## 8. 健康检查与排障

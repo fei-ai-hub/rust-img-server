@@ -16,8 +16,8 @@
 - 文档：`README.md`、`docs/design.md`、`docs/api.md`、`docs/operations.md`、`docs/cdn.md`、`RELEASING.md`。
 - Web 管理界面：`web/index.html`、`web/app.css`、`web/app.js` 通过 `include_str!` 内嵌到二进制，浏览器访问 `/` 使用账号密码登录（默认 `admin`，初始密码为空，首次登录强制改密，8–128 字符）后可分页/搜索浏览图片、复制链接、上传和删除图片。账号状态保存在 `data/auth.json`（由 `RUST_IMG_SERVER_AUTH_FILE` 覆盖，不能放到公开的 `uploads/`）。
 - 元数据与缓存：SQLite 索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖），API Key 状态默认 `data/api_keys.json`（`RUST_IMG_SERVER_API_KEYS_FILE` 覆盖，只存 Key 哈希、权限 `0600`），均位于 `/opt/work/data` bind mount 内，不能放进公开 `uploads/`；原图仍保存在 `uploads/`。`GET /api/images` 支持 `page`/`page_size`（默认 24，最大 100）/`q`，无分页/搜索参数保持旧全量返回兼容，并返回 `id`/`url` 映射字段。
-- API 命名与缓存分类：新管理接口为 `/api/v2/images`（`GET` 分页/搜索、`POST` 二进制上传、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`）及 `/api/v2/api-keys`（`GET` 列表、`POST` 创建、`POST /api/v2/api-keys/{id}/revoke`、`DELETE /api/v2/api-keys/{id}`）；旧 `/api/upload`、`/api/images*`、`/api/thumbnail` 迁移期保留冻结；全部位于 `/api/*` 并由 `api_router()` 强制 `Cache-Control: private, no-store`。新公开访问为 `GET /i/{id}`（无扩展名，按源图格式与 `Accept` 返回 `302` 到带后缀 URL，`Cache-Control: no-store`、无 `Vary`）与 `GET /i/{id}.{ext}`（带后缀 `webp`/`png`/`jpg`/`jpeg`/`gif`，公开长缓存且无 `Vary`）；`/i/*` 无需新增 EdgeOne 规则（免费版按 URL 可缓存），但若站点有“强制缓存 200”规则则必须保留 `/api/*`、`/thumbnail` 不缓存规则；旧 `/uploads/*path` 迁移期仅返回原图字节（无 WebP、无 `Vary`）；`/healthz`、`/readyz` 用 `no-store`；完整 CDN 规则见 `docs/cdn.md`。
-- SQLite `images` 表包含 `id`（唯一）、`mime`、`width`、`height` 等列，旧库启动时自动增量迁移/回填；新上传使用 32 位 hex 随机 ID，公开统一入口 `/i/{id}` 不含扩展名，`/i/{id}.{ext}` 仅作带后缀缓存目标。
+- API 命名与缓存分类：新管理接口为 `/api/v2/images`（`GET` 分页/搜索、`POST` 二进制上传、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`）、临时迁移接口 `GET /api/v2/images/resolve?path=<旧路径或旧URL>`（仅查 SQLite `images.path` 与临时表 `legacy_image_aliases`，不扫描磁盘，返回新 `/i/{id}`、ID 与可用带后缀链接，迁移后随旧接口移除）及 `/api/v2/api-keys`（`GET` 列表、`POST` 创建、`POST /api/v2/api-keys/{id}/revoke`、`DELETE /api/v2/api-keys/{id}`）；旧 `/api/upload`、`/api/images*`、`/api/thumbnail` 迁移期保留冻结；全部位于 `/api/*` 并由 `api_router()` 强制 `Cache-Control: private, no-store`。新公开访问为 `GET /i/{id}`（无扩展名，按源图格式与 `Accept` 返回 `302` 到带后缀 URL，`Cache-Control: no-store`、无 `Vary`）与 `GET /i/{id}.{ext}`（带后缀 `webp`/`png`/`jpg`/`jpeg`/`gif`，公开长缓存且无 `Vary`）；`/i/*` 无需新增 EdgeOne 规则（免费版按 URL 可缓存），但若站点有“强制缓存 200”规则则必须保留 `/api/*`、`/thumbnail` 不缓存规则；旧 `/uploads/*path` 迁移期仅返回原图字节（无 WebP、无 `Vary`）；`/healthz`、`/readyz` 用 `no-store`；完整 CDN 规则见 `docs/cdn.md`。
+- SQLite `images` 表包含 `id`（唯一）、`mime`、`width`、`height` 等列，旧库启动时自动增量迁移/回填；临时表 `legacy_image_aliases(legacy_path PRIMARY KEY, image_id)` 由启动迁移自动创建，删除/对账时清理孤儿别名，最终随临时解析接口移除。新上传使用 32 位 hex 随机 ID，公开统一入口 `/i/{id}` 不含扩展名，`/i/{id}.{ext}` 仅作带后缀缓存目标。
 - 工具链固定为 `rust-toolchain.toml` 的 `1.99.0`，`Cargo.lock` 必须提交。
 
 ## 开发命令
@@ -35,14 +35,14 @@ cargo test --bin img-server
 
 - 本地运行必须在仓库根目录，`uploads/` 相对当前目录生成；启动必须提供 `UPLOAD_TOKEN` 或 `UPLOAD_TOKEN_FILE`。
 - 修复 bug 时先补能复现问题的测试。
-- 测试辅助 `MediaStore`/临时目录不得写入仓库 `uploads/`、`data/`；新增用例放在对应模块的 `#[cfg(test)] mod tests`（共享辅助放 `src/test_support.rs`），E2E 覆盖分页搜索、缩略图认证/缓存、无后缀重定向、带后缀缓存、API Key 生命周期与删除清理。
+- 测试辅助 `MediaStore`/临时目录不得写入仓库 `uploads/`、`data/`；新增用例放在对应模块的 `#[cfg(test)] mod tests`（共享辅助放 `src/test_support.rs`），E2E 覆盖分页搜索、缩略图认证/缓存、无后缀重定向、带后缀缓存、API Key 生命周期、临时旧路径解析与删除清理。
 - 不提交 `.env`、`uploads/`、`data/`、`target/` 或测试产物。
 
 ## 安全约定
 
 - Bearer token 路径由 `UploadAuth` 提取器校验（常量时间比较），缺失/错误 token 返回 `401` 并带 `WWW-Authenticate: Bearer`；`ApiAuth` 在 Bearer 之外额外接受有效会话 Cookie。
 - `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 公开；不要把敏感文件放入 `uploads/`。`/healthz`、`/readyz` 响应必须带 `Cache-Control: no-store`。
-- `GET /api/v2/images`、`POST /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 以及旧的 `/api/images*`、`POST /api/upload`、`GET /api/thumbnail?path=...` 必须由 Bearer token 或有效会话 Cookie 保护；列表忽略符号链接/非图片；删除只允许普通图片文件，拒绝 `..`、目录、符号链接和非图片（返回 `404`），同步删除 SQLite 索引与缩略图/WebP 缓存，清理空日期目录但不删除 `uploads/` 根目录。
+- `GET /api/v2/images`、`GET /api/v2/images/resolve`、`POST /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 以及旧的 `/api/images*`、`POST /api/upload`、`GET /api/thumbnail?path=...` 必须由 Bearer token 或有效会话 Cookie 保护；解析接口仅查 SQLite（`images.path` + 临时 `legacy_image_aliases`），不做磁盘兜底，非法/缺失输入返回 `400`、未索引返回 `404`，迁移完成后移除；列表忽略符号链接/非图片；删除只允许普通图片文件，拒绝 `..`、目录、符号链接和非图片（返回 `404`），同步删除 SQLite 索引、别名与缩略图/WebP 缓存，清理空日期目录但不删除 `uploads/` 根目录。
 - 新上传 `POST /api/v2/images` 接收原始二进制 body（只允许 png/jpeg/webp/gif，≤ 7 MiB），必须校验实际格式与 `Content-Type` 一致且可解码；沿用 8 并发/排队 2 秒/30 秒读取超时与 413/408/429 语义。
 - 新公开访问 `GET /i/{id}` 不暴露扩展名并返回 `302` 到带后缀 URL（`Cache-Control: no-store`、无 `Vary`）：PNG/JPEG 源图按 `Accept` 是否显式接受 `image/webp`（q>0）跳 `.webp` 或 `.png`/`.jpg`，已有 WebP 跳 `.webp`，GIF 跳 `.gif`。带后缀 `GET /i/{id}.{ext}` 仅支持 `webp`/`png`/`jpg`/`jpeg`/`gif`：`.webp` 对 png/jpeg 懒生成缓存 WebP（质量 80，保留透明）、转换失败回退原图与原 MIME、已有 WebP 原样、GIF 返回 `406`；其他后缀仅源格式匹配时返回原图，不匹配 `404`；所有 `200` 响应公开长缓存且无 `Vary`。旧 `GET /uploads/*path` 迁移期固定返回原图字节，不做 WebP 转换、不发送 `Vary: Accept`。缩略图（最长边 480px JPEG 质量 75）与 WebP 转换必须在 `spawn_blocking` 执行并共享并发上限 2；缩略图响应 `Cache-Control: private, no-store`，旧 `/thumbnail?path=...` 仅允许 `307` 跳转到 `/api/thumbnail`，旧 `/thumbnails/*path` 路由保持移除。
 - 所有 `/api/*` 响应（含错误响应）必须保留 `Cache-Control: private, no-store`；新增动态/受保护接口必须注册在 `api_router()` 的 `/api/*` 下，不要放到根路径或 `/uploads/`。`/i/{id}` 返回 `302` + `no-store`；`/i/{id}.{ext}` 可保留公开长缓存且无 `Vary`；旧 `/uploads/*path` 迁移期固定返回原图且无 `Vary`；CDN 必须对 `/api/*` 不缓存。

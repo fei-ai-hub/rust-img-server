@@ -6,7 +6,7 @@
 
 - `POST /api/v2/images`：校验 `UPLOAD_TOKEN`/会话后接收原始二进制图片（`Content-Type` + body ≤ 7 MiB），校验格式/宽高并写入 `uploads/YYYY/MM/DD/<id>.<ext>`，同步写入 SQLite 索引，返回 `201` 与 `id`/`url: /i/{id}` 等元数据。
 - `GET /i/{id}`：公开无扩展名统一入口；按源图 MIME 与 `Accept` 返回 `302` 到带后缀 URL（`Cache-Control: no-store`、无 `Vary`）。带后缀 `GET /i/{id}.{ext}` 返回原图或懒生成缓存 WebP，公开长缓存且无 `Vary`，便于 CDN 按 URL 缓存（WebP 通过 `302 → /i/{id}.webp` 走 CDN）。
-- `GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`：受鉴权保护的新版分页/搜索、删除与 JPEG 缩略图接口。
+- `GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`：受鉴权保护的新版分页/搜索、删除与 JPEG 缩略图接口；临时迁移接口 `GET /api/v2/images/resolve?path=...` 仅查 SQLite（`images.path` + 临时别名表）把旧 `/uploads/*` 路径解析为新 `/i/{id}` 及带后缀链接，不扫描磁盘，迁移完成后与旧接口一起移除。
 - `/api/v2/api-keys`（`GET` 列表、`POST` 创建、`POST /api/v2/api-keys/{id}/revoke`、`DELETE /api/v2/api-keys/{id}`）：仅管理员会话 + CSRF 可管理的 API Key 生命周期接口。
 - 旧接口迁移期保留：`POST /api/upload` 与 `POST /upload`（base64 JSON）、`GET /uploads/*path`（降级为固定返回原图，不做 WebP 协商）、`GET /api/thumbnail?path=...`、`GET /api/images`（额外返回 `id`/`url` 映射）、`DELETE /api/images/*path`。
 - `GET /healthz`、`GET /readyz`：供 Compose healthcheck 和负载均衡探活。
@@ -25,6 +25,7 @@ HTTP 请求
   ├── /healthz, /readyz        → 无鉴权，返回 JSON 状态
   ├── /api/session*            → 账号密码登录/会话/改密/登出
   ├── /api/v2/images           → GET 分页/搜索；POST 二进制上传（校验/限流）→ 落盘 + SQLite
+  ├── /api/v2/images/resolve   → GET 临时旧路径解析（仅 SQLite images/别名 → /i/{id}）
   ├── /api/v2/images/:id       → DELETE 删除原图/索引/缓存
   ├── /api/v2/images/:id/thumbnail → GET 受保护 480px JPEG 缩略图
   ├── /api/images*             → 旧版列表/删除（迁移期保留，列表带 id/url 映射）
@@ -46,7 +47,7 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 - token 包装为 `TokenConfig`，通过 `AddExtensionLayer` 注入请求扩展。
 - `UploadAuth` 实现 `FromRequest`，仅接受 `Authorization: Bearer <token>`，使用手写常量时间比较；失败统一返回 `401` 并带 `WWW-Authenticate: Bearer`。该类型保留供 Bearer 兼容路径和既有测试使用。
 - `ApiAuth` 实现双鉴权：请求存在 `Authorization` 头时只校验 Bearer token（不回退 Cookie）；否则校验 `img_server_session` Cookie 会话，必须是已改密会话且非安全方法带正确 `X-CSRF-Token`。Bearer token 路径行为与之前一致。
-- 新 `/api/v2/*` 与旧 `/api/*` 管理接口统一按 `ApiAuth` 保护；Bearer 分支先按常量时间比较静态 `UPLOAD_TOKEN`，不匹配时查询 API Key 存储，接受未过期、未撤销的有效 Key；`AdminSession` 仅接受管理员会话 Cookie（拒绝 `Authorization` 头与 `must_change_password=true`，非安全方法校验 CSRF），用于 `/api/v2/api-keys*`。`/upload`、`/thumbnail` 仅为旧兼容别名（其中 `/thumbnail` 返回 `307` 到 `/api/thumbnail`）。
+- 新 `/api/v2/*` 与旧 `/api/*` 管理接口统一按 `ApiAuth` 保护（含临时解析接口 `GET /api/v2/images/resolve`）；Bearer 分支先按常量时间比较静态 `UPLOAD_TOKEN`，不匹配时查询 API Key 存储，接受未过期、未撤销的有效 Key；`AdminSession` 仅接受管理员会话 Cookie（拒绝 `Authorization` 头与 `must_change_password=true`，非安全方法校验 CSRF），用于 `/api/v2/api-keys*`。`/upload`、`/thumbnail` 仅为旧兼容别名（其中 `/thumbnail` 返回 `307` 到 `/api/thumbnail`）。
 - `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 不挂鉴权；`/healthz`、`/readyz` 响应 `Cache-Control: no-store`。
 
 ## 上传流程与资源限制
@@ -65,6 +66,7 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 - `MediaStore` 持有 `uploads/` 根目录、SQLite 连接（`Arc<Mutex<Connection>>`）、缩略图目录、WebP 缓存目录和转换信号量（`Semaphore(2)`），通过 `AddExtensionLayer` 注入相关 handler。
 - 默认路径：`data/images.db`、`data/thumbnails/`、`data/webp/`，均在现有 `/opt/work/data` bind mount 下；可用 `RUST_IMG_SERVER_DB_FILE`、`RUST_IMG_SERVER_THUMB_DIR`、`RUST_IMG_SERVER_WEBP_DIR` 覆盖。DB 目录/缓存目录启动时创建，Unix 上 DB 文件权限 `0600`；数据库启用 WAL 与 `synchronous=NORMAL`、`busy_timeout=5s`。
 - 表 `images(path TEXT PRIMARY KEY, size INTEGER, modified INTEGER, format TEXT, id TEXT UNIQUE, mime TEXT, width INTEGER, height INTEGER)` 与索引 `idx_images_order(modified DESC, path ASC)`、`idx_images_id(id)`；`path` 为相对 `uploads/` 的统一 `/` 路径。已有库启动时通过 `PRAGMA table_info(images)` 增量加列并创建唯一索引。
+- 临时表 `legacy_image_aliases(legacy_path TEXT PRIMARY KEY, image_id TEXT NOT NULL)` + `idx_legacy_image_aliases_image_id(image_id)` 由启动时增量创建，仅服务临时 `GET /api/v2/images/resolve`：先查 `images.path`，再通过别名关联 `images.id`；不扫描磁盘、不对未入 SQLite 的文件兜底。删除图片或启动对账时删除无对应 `images.id` 的别名；后续移除临时接口时一并删除该表和代码。
 - 启动时扫描 `uploads/` 增量对账：忽略符号链接、非支持图片、非法路径，补齐缺失的 `id`（标准旧 UUID 文件名去连字符，其他文件名生成随机 32 位 hex UUID，冲突时重新生成）、MIME 和宽高，插入/更新变化项并删除已不存在记录。旧上传/新上传成功落盘后写入完整索引；删除成功删除文件后清理索引行与缩略图/WebP 缓存。
 - 旧 `GET /api/images` 带 `page`/`page_size`/`q` 时执行 SQL 分页和路径搜索，不带参数时走旧的全量查询；响应项新增 `id`、`url` 映射字段并保留 `path`/`uri`/`thumbnail_uri`。新 `GET /api/v2/images` 固定分页/搜索（默认每页 24、最大 100），`q` 同时匹配 `path` 或 `id`。
 - 元数据接口失败返回 `500`；启动阶段无法创建/打开/初始化 DB 或目录时 stderr 报错并以退出码 1 终止。
