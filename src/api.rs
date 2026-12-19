@@ -12,6 +12,7 @@ use axum::{
 };
 use hyper::{Body, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use tokio::fs;
 use tower::util::MapResponseLayer;
 
@@ -175,6 +176,7 @@ pub(crate) fn api_router() -> Router {
         .route("/upload", post(upload))
         .route("/thumbnail", get(thumbnail_image))
         .route("/v2/images", get(list_images_v2).post(upload_v2))
+        .route("/v2/images/resolve", get(resolve_legacy_image))
         .route("/v2/images/:id", delete(delete_image_v2))
         .route("/v2/images/:id/thumbnail", get(thumbnail_image_v2))
         .route("/v2/api-keys", get(list_api_keys).post(create_api_key))
@@ -387,6 +389,137 @@ pub(crate) async fn thumbnail_image_v2(
         }
     };
     thumbnail_image_impl(&store, &record.path).await
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ResolveLegacyQuery {
+    pub(crate) path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ResolveLegacyResp {
+    pub(crate) legacy_path: String,
+    pub(crate) legacy_uri: String,
+    pub(crate) path: String,
+    pub(crate) id: String,
+    pub(crate) url: String,
+    pub(crate) content_type: String,
+    pub(crate) urls: BTreeMap<&'static str, String>,
+}
+
+pub(crate) fn normalize_legacy_path(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        let slash = rest.find('/')?;
+        if slash == 0 {
+            return None;
+        }
+        rest[slash..]
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let relative = if let Some(rest) = path.strip_prefix("/uploads/") {
+        rest
+    } else if let Some(rest) = path.strip_prefix("uploads/") {
+        rest
+    } else if path.starts_with('/') {
+        return None;
+    } else {
+        path.as_str()
+    };
+    if relative.is_empty() {
+        return None;
+    }
+    sanitize_upload_path(relative)?;
+    Some(relative.to_string())
+}
+
+pub(crate) fn suffixed_resolve_urls(
+    mime: &str,
+    id: &str,
+) -> Option<BTreeMap<&'static str, String>> {
+    let base = format!("/i/{}", id);
+    let mut urls = BTreeMap::new();
+    match mime {
+        "image/png" => {
+            urls.insert("png", format!("{}.png", base));
+            urls.insert("webp", format!("{}.webp", base));
+        }
+        "image/jpeg" => {
+            urls.insert("jpg", format!("{}.jpg", base));
+            urls.insert("jpeg", format!("{}.jpeg", base));
+            urls.insert("webp", format!("{}.webp", base));
+        }
+        "image/webp" => {
+            urls.insert("webp", format!("{}.webp", base));
+        }
+        "image/gif" => {
+            urls.insert("gif", format!("{}.gif", base));
+        }
+        _ => return None,
+    }
+    Some(urls)
+}
+
+pub(crate) async fn resolve_legacy_image(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Query(query): Query<ResolveLegacyQuery>,
+) -> Response<Body> {
+    let raw_path = match query.path {
+        Some(path) if !path.trim().is_empty() => path,
+        _ => return empty_response(StatusCode::BAD_REQUEST),
+    };
+    let legacy_path = match normalize_legacy_path(&raw_path) {
+        Some(path) => path,
+        None => return empty_response(StatusCode::BAD_REQUEST),
+    };
+    let record = match store.resolve_legacy_path(&legacy_path) {
+        Ok(Some(record)) => record,
+        Ok(None) => return empty_response(StatusCode::NOT_FOUND),
+        Err(error) => {
+            eprintln!(
+                "failed to resolve legacy image path {}: {}",
+                legacy_path, error
+            );
+            return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    if !is_valid_media_id(&record.id) {
+        eprintln!(
+            "resolved legacy image path {} has invalid media id",
+            legacy_path
+        );
+        return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let content_type = record_mime(&record);
+    let Some(urls) = suffixed_resolve_urls(&content_type, &record.id) else {
+        eprintln!(
+            "resolved legacy image path {} has unsupported content type {}",
+            legacy_path, content_type
+        );
+        return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let response = ResolveLegacyResp {
+        legacy_uri: format!("/uploads/{}", legacy_path),
+        legacy_path,
+        url: format!("/i/{}", record.id),
+        id: record.id,
+        path: record.path,
+        content_type,
+        urls,
+    };
+    json_response(StatusCode::OK, &response, None)
 }
 
 #[cfg(test)]
@@ -1215,6 +1348,228 @@ mod tests {
                 .total,
             0
         );
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[test]
+    fn normalize_legacy_path_accepts_supported_forms_and_rejects_invalid() {
+        let canonical = "img/2021/06/16/20210616171819.image";
+        for input in [
+            canonical,
+            "/uploads/img/2021/06/16/20210616171819.image",
+            "uploads/img/2021/06/16/20210616171819.image",
+            "https://pic.feilewu.cn/uploads/img/2021/06/16/20210616171819.image",
+            "http://pic.feilewu.cn/uploads/img/2021/06/16/20210616171819.image?x=1",
+            "  https://pic.feilewu.cn/uploads/img/2021/06/16/20210616171819.image  ",
+        ] {
+            assert_eq!(
+                normalize_legacy_path(input).as_deref(),
+                Some(canonical),
+                "{input}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "/uploads/",
+            "/other/foo.png",
+            "/img/foo.png",
+            "../Cargo.toml",
+            "img/../Cargo.toml",
+            "img\0/foo.png",
+            "ftp://pic.feilewu.cn/uploads/img/foo.png",
+            "https://pic.feilewu.cn/other/img/foo.png",
+        ] {
+            assert_eq!(normalize_legacy_path(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn suffixed_resolve_urls_cover_supported_mime_types() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let png = suffixed_resolve_urls("image/png", id).unwrap();
+        assert_eq!(png.len(), 2);
+        assert_eq!(png.get("png").unwrap(), &format!("/i/{}.png", id));
+        assert_eq!(png.get("webp").unwrap(), &format!("/i/{}.webp", id));
+
+        let jpeg = suffixed_resolve_urls("image/jpeg", id).unwrap();
+        assert_eq!(jpeg.len(), 3);
+        assert_eq!(jpeg.get("jpg").unwrap(), &format!("/i/{}.jpg", id));
+        assert_eq!(jpeg.get("jpeg").unwrap(), &format!("/i/{}.jpeg", id));
+        assert_eq!(jpeg.get("webp").unwrap(), &format!("/i/{}.webp", id));
+
+        let webp = suffixed_resolve_urls("image/webp", id).unwrap();
+        assert_eq!(webp.len(), 1);
+        assert_eq!(webp.get("webp").unwrap(), &format!("/i/{}.webp", id));
+
+        let gif = suffixed_resolve_urls("image/gif", id).unwrap();
+        assert_eq!(gif.len(), 1);
+        assert_eq!(gif.get("gif").unwrap(), &format!("/i/{}.gif", id));
+
+        assert!(suffixed_resolve_urls("image/bmp", id).is_none());
+    }
+
+    async fn resolve_request(
+        app: &Router,
+        path: Option<&str>,
+        auth: Option<&str>,
+    ) -> Response<axum::body::BoxBody> {
+        let uri = match path {
+            Some(path) => format!("/api/v2/images/resolve?path={}", encode_query_value(path)),
+            None => "/api/v2/images/resolve".to_string(),
+        };
+        let mut builder = Request::builder().method("GET").uri(uri);
+        if let Some(auth) = auth {
+            builder = builder.header(header::AUTHORIZATION, auth);
+        }
+        app.clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn resolve_legacy_image_returns_mapped_urls_and_enforces_auth() {
+        let (store, base) = temp_media_store();
+        let relative = "2026/12/19/legacy-resolve.png";
+        let full_path = store.uploads_root.join(relative);
+        fs::create_dir_all(full_path.parent().unwrap())
+            .await
+            .unwrap();
+        fs::write(&full_path, sample_png(2, 2)).await.unwrap();
+        store.index_relative(relative).unwrap();
+        let id = store
+            .query_images_v2(&ImageListQuery::default())
+            .unwrap()
+            .items[0]
+            .id
+            .clone();
+        let old_path = "img/2021/06/16/20210616171819.image";
+        store.insert_legacy_alias(old_path, &id).unwrap();
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            test_auth_state(),
+            store,
+        );
+
+        let response = resolve_request(&app, Some(relative), None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+            "Bearer"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains(&id));
+
+        let response = resolve_request(&app, Some(relative), Some("Bearer wrong")).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+
+        let response = resolve_request(&app, Some(relative), Some("Bearer secret")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
+        assert_eq!(json["legacy_path"], relative);
+        assert_eq!(json["legacy_uri"], format!("/uploads/{}", relative));
+        assert_eq!(json["path"], relative);
+        assert_eq!(json["id"], id);
+        assert_eq!(json["url"], format!("/i/{}", id));
+        assert_eq!(json["content_type"], "image/png");
+        assert_eq!(json["urls"]["png"], format!("/i/{}.png", id));
+        assert_eq!(json["urls"]["webp"], format!("/i/{}.webp", id));
+        assert_eq!(json["urls"].as_object().unwrap().len(), 2);
+
+        for input in [
+            format!("/uploads/{}", relative),
+            format!("uploads/{}", relative),
+            format!("https://pic.feilewu.cn/uploads/{}", relative),
+        ] {
+            let response = resolve_request(&app, Some(&input), Some("Bearer secret")).await;
+            assert_eq!(response.status(), StatusCode::OK, "{input}");
+            let json: serde_json::Value =
+                serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                    .unwrap();
+            assert_eq!(json["legacy_path"], relative, "{input}");
+            assert_eq!(json["path"], relative, "{input}");
+            assert_eq!(json["id"], id, "{input}");
+        }
+
+        let response = resolve_request(&app, Some(old_path), Some("Bearer secret")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
+        assert_eq!(json["legacy_path"], old_path);
+        assert_eq!(json["legacy_uri"], format!("/uploads/{}", old_path));
+        assert_eq!(json["path"], relative);
+        assert_eq!(json["id"], id);
+        assert_eq!(json["url"], format!("/i/{}", id));
+        assert_eq!(json["urls"]["png"], format!("/i/{}.png", id));
+        assert_eq!(json["urls"]["webp"], format!("/i/{}.webp", id));
+
+        for path in [
+            "/other/foo.png",
+            "/img/foo.png",
+            "../Cargo.toml",
+            "https://pic.feilewu.cn/other/foo.png",
+        ] {
+            let response = resolve_request(&app, Some(path), Some("Bearer secret")).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "private, no-store",
+                "{path}"
+            );
+        }
+        for (path, expected) in [
+            (None, StatusCode::BAD_REQUEST),
+            (Some(""), StatusCode::BAD_REQUEST),
+            (Some("img/missing.image"), StatusCode::NOT_FOUND),
+        ] {
+            let response = resolve_request(&app, path, Some("Bearer secret")).await;
+            assert_eq!(response.status(), expected, "{path:?}");
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "private, no-store",
+                "{path:?}"
+            );
+        }
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v2/images/{}", id))
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        for path in [relative, old_path] {
+            let response = resolve_request(&app, Some(path), Some("Bearer secret")).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
         let _ = fs::remove_dir_all(&base).await;
     }
 }
