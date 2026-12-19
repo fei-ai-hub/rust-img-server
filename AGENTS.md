@@ -12,7 +12,7 @@
 
 - 仓库：`fei-ai-hub/rust-img-server`，默认分支 `main`。
 - Rust 服务：模块化源码位于 `src/`（Rust 2021，axum 0.3）：`main.rs` 启动/路由组装，`http.rs` 响应与静态资源，`auth.rs` 账号/会话/鉴权，`media.rs` SQLite 与缓存，`uploads.rs` 上传，`public_images.rs` `/i/*` 与 `/uploads/*`，`api.rs` 管理 API；测试位于各模块 `#[cfg(test)] mod tests`，共享夹具在 `test_support.rs`。
-- 版本：`v1.8.0`。版本号来源为 `Cargo.toml`，发布前必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md` 保持一致并用 `scripts/check_release_version.py` 校验。
+- 版本：`v1.9.0`。版本号来源为 `Cargo.toml`，发布前必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md` 保持一致并用 `scripts/check_release_version.py` 校验。
 - 文档：`README.md`、`docs/design.md`、`docs/api.md`、`docs/operations.md`、`docs/cdn.md`、`RELEASING.md`。
 - Web 管理界面：`web/index.html`、`web/app.css`、`web/app.js` 通过 `include_str!` 内嵌到二进制，浏览器访问 `/` 使用账号密码登录（默认 `admin`，初始密码为空，首次登录强制改密，8–128 字符）后可分页/搜索浏览图片、复制链接、上传和删除图片。账号状态保存在 `data/auth.json`（由 `RUST_IMG_SERVER_AUTH_FILE` 覆盖，不能放到公开的 `uploads/`）。
 - 元数据与缓存：SQLite 索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖），API Key 状态默认 `data/api_keys.json`（`RUST_IMG_SERVER_API_KEYS_FILE` 覆盖，只存 Key 哈希、权限 `0600`），均位于 `/opt/work/data` bind mount 内，不能放进公开 `uploads/`；原图仍保存在 `uploads/`。`GET /api/images` 支持 `page`/`page_size`（默认 24，最大 100）/`q`，无分页/搜索参数保持旧全量返回兼容，并返回 `id`/`url` 映射字段。
