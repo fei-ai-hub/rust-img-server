@@ -36,7 +36,7 @@ curl http://127.0.0.1:3000/readyz
 镜像 tag 写在 `compose.yaml` 中，例如：
 
 ```yaml
-image: ghcr.io/fei-ai-hub/rust-img-server:v1.4.0
+image: ghcr.io/fei-ai-hub/rust-img-server:v1.5.0
 ```
 
 不要使用 `latest`，也不要省略 tag。`compose.yaml` 默认只绑定 `127.0.0.1:3000`；公网访问必须前置 Caddy、Nginx 等 TLS 反向代理，并在代理层配置 per-IP 限流与磁盘配额。

@@ -6,7 +6,7 @@ FROM --platform=$BUILDPLATFORM rust:1.99.0-bookworm AS build
 
 WORKDIR /src
 
-ARG VERSION=v1.4.0
+ARG VERSION=v1.5.0
 ARG BUILDARCH
 ARG TARGETARCH
 ARG TARGETOS=linux
@@ -65,7 +65,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim
 
-ARG VERSION=v1.4.0
+ARG VERSION=v1.5.0
 LABEL org.opencontainers.image.version="${VERSION}"
 
 RUN apt-get update \
