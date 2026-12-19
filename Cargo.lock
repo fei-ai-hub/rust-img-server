@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "img-server"
-version = "1.10.0"
+version = "2.0.0"
 dependencies = [
  "argon2",
  "async-trait",
