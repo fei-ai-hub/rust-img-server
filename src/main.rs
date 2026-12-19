@@ -5,11 +5,11 @@ use argon2::{
 use async_trait::async_trait;
 use axum::{
     body::{Bytes, Empty},
-    extract::{Extension, FromRequest, Path, Query, RequestParts},
+    extract::{Extension, FromRequest, Path, Query, RawQuery, RequestParts},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method},
     response::IntoResponse,
     routing::{delete, get, post},
-    AddExtensionLayer, Json, Router,
+    AddExtensionLayer, Router,
 };
 use chrono::Local;
 use hyper::{body::HttpBody, Body, Response, StatusCode};
@@ -26,6 +26,7 @@ use tokio::fs;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, Duration};
+use tower::util::MapResponseLayer;
 use uuid::Uuid;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -423,7 +424,10 @@ fn json_response<T: Serialize>(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
     if let Some(cookie) = cookie {
         if let Ok(value) = HeaderValue::from_str(&cookie) {
             headers.insert(header::SET_COOKIE, value);
@@ -435,10 +439,12 @@ fn json_response<T: Serialize>(
 fn empty_response(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = status;
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -883,10 +889,12 @@ fn not_found() -> Response<Body> {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -1235,7 +1243,14 @@ async fn upload(
     _auth: ApiAuth,
     _permit: UploadPermit,
     UploadBody(body): UploadBody,
-) -> Result<Json<UploadResp>, StatusCode> {
+) -> Response<Body> {
+    match upload_inner(store, body).await {
+        Ok(uri) => json_response(StatusCode::OK, &UploadResp { uri }, None),
+        Err(status) => empty_response(status),
+    }
+}
+
+async fn upload_inner(store: MediaStore, body: Vec<u8>) -> Result<String, StatusCode> {
     let payload: UploadReq = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     // 解析出 JSON 后不再需要原始 body，尽早释放以降低并发上传的内存峰值。
     drop(body);
@@ -1276,8 +1291,7 @@ async fn upload(
             eprintln!("failed to index uploaded image: {}", error);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    let uri = format!("/uploads/{}", relative);
-    Ok(Json(UploadResp { uri }))
+    Ok(format!("/uploads/{}", relative))
 }
 
 fn get_img_type(base64_img: &str) -> Result<String, String> {
@@ -1328,7 +1342,7 @@ impl ImageItem {
     fn new(path: String, size: u64, modified: u64) -> Self {
         Self {
             uri: format!("/uploads/{}", path),
-            thumbnail_uri: format!("/thumbnail?path={}", encode_query_value(&path)),
+            thumbnail_uri: format!("/api/thumbnail?path={}", encode_query_value(&path)),
             path,
             size,
             modified,
@@ -2019,6 +2033,42 @@ async fn thumbnail_image(
     thumbnail_image_impl(&store, &query.path).await
 }
 
+async fn legacy_thumbnail_redirect(RawQuery(query): RawQuery) -> Response<Body> {
+    let location = match query {
+        Some(query) if !query.is_empty() => format!("/api/thumbnail?{}", query),
+        _ => "/api/thumbnail".to_string(),
+    };
+    let mut response = empty_response(StatusCode::TEMPORARY_REDIRECT);
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    response
+}
+
+fn force_api_no_store(
+    mut response: Response<axum::body::BoxBody>,
+) -> Response<axum::body::BoxBody> {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
+fn api_router() -> Router {
+    Router::new()
+        .route("/images", get(list_images))
+        .route("/images/*path", delete(delete_image))
+        .route("/upload", post(upload))
+        .route("/thumbnail", get(thumbnail_image))
+        .route(
+            "/session",
+            get(session_info).post(session_login).delete(session_logout),
+        )
+        .route("/session/password", post(session_change_password))
+        .layer(MapResponseLayer::new(force_api_no_store))
+}
+
 #[cfg(test)]
 async fn list_images_in(root: &std::path::Path) -> Result<Vec<ImageItem>, StatusCode> {
     let mut stack = vec![root.to_path_buf()];
@@ -2105,12 +2155,14 @@ async fn list_images(
     Extension(store): Extension<MediaStore>,
     _auth: ApiAuth,
     Query(query): Query<ImageListQuery>,
-) -> Result<Json<ImageListResp>, StatusCode> {
-    let response = store.query_images(&query).map_err(|error| {
-        eprintln!("failed to list images: {}", error);
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    Ok(Json(response))
+) -> Response<Body> {
+    match store.query_images(&query) {
+        Ok(response) => json_response(StatusCode::OK, &response, None),
+        Err(error) => {
+            eprintln!("failed to list images: {}", error);
+            empty_response(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 async fn delete_image_in(root: &std::path::Path, path: &str) -> Result<(), StatusCode> {
@@ -2143,9 +2195,11 @@ async fn delete_image(
     Extension(store): Extension<MediaStore>,
     _auth: ApiAuth,
     Path(path): Path<String>,
-) -> Result<StatusCode, StatusCode> {
+) -> Response<Body> {
     let relative_input = strip_wildcard_prefix(&path).to_string();
-    delete_image_in(&store.uploads_root, &relative_input).await?;
+    if let Err(status) = delete_image_in(&store.uploads_root, &relative_input).await {
+        return empty_response(status);
+    }
     if let Some(relative) = sanitize_upload_path(&relative_input) {
         let store_for_cleanup = store.clone();
         let relative_string = relative.to_string_lossy().into_owned();
@@ -2154,15 +2208,23 @@ async fn delete_image(
         })
         .await;
     }
-    Ok(StatusCode::NO_CONTENT)
+    empty_response(StatusCode::NO_CONTENT)
 }
 
-async fn healthz() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok" }))
+fn health_response(value: serde_json::Value) -> Response<Body> {
+    let mut response = json_response(StatusCode::OK, &value, None);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
-async fn readyz() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ready" }))
+async fn healthz() -> Response<Body> {
+    health_response(serde_json::json!({ "status": "ok" }))
+}
+
+async fn readyz() -> Response<Body> {
+    health_response(serde_json::json!({ "status": "ready" }))
 }
 
 #[tokio::main]
@@ -2211,18 +2273,12 @@ async fn main() {
         .route("/", get(index_html))
         .route("/assets/app.css", get(app_css))
         .route("/assets/app.js", get(app_js))
-        .route("/api/images", get(list_images))
-        .route("/api/images/*path", delete(delete_image))
-        .route(
-            "/api/session",
-            get(session_info).post(session_login).delete(session_logout),
-        )
-        .route("/api/session/password", post(session_change_password))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/upload", post(upload))
-        .route("/thumbnail", get(thumbnail_image))
+        .route("/thumbnail", get(legacy_thumbnail_redirect))
         .route("/uploads/*path", get(serve_image))
+        .nest("/api", api_router())
         .layer(AddExtensionLayer::new(token))
         .layer(AddExtensionLayer::new(auth_state))
         .layer(AddExtensionLayer::new(media_store))
@@ -2414,18 +2470,12 @@ mod tests {
             .route("/", get(index_html))
             .route("/assets/app.css", get(app_css))
             .route("/assets/app.js", get(app_js))
-            .route("/api/images", get(list_images))
-            .route("/api/images/*path", delete(delete_image))
-            .route(
-                "/api/session",
-                get(session_info).post(session_login).delete(session_logout),
-            )
-            .route("/api/session/password", post(session_change_password))
             .route("/healthz", get(healthz))
             .route("/readyz", get(readyz))
             .route("/upload", post(upload))
-            .route("/thumbnail", get(thumbnail_image))
+            .route("/thumbnail", get(legacy_thumbnail_redirect))
             .route("/uploads/*path", get(serve_image))
+            .nest("/api", api_router())
             .layer(AddExtensionLayer::new(TokenConfig(Arc::new(
                 token.to_string(),
             ))))
@@ -2487,6 +2537,10 @@ mod tests {
             .unwrap();
         let response = app_with_token("secret").oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[..], br#"{"status":"ok"}"#);
     }
@@ -2500,8 +2554,96 @@ mod tests {
             .unwrap();
         let response = app_with_token("secret").oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[..], br#"{"status":"ready"}"#);
+    }
+
+    #[tokio::test]
+    async fn api_routes_are_private_no_store_and_aliases_work() {
+        let app = app_with_token("secret");
+
+        for (method, uri, body) in [
+            ("GET", "/api/images", Body::empty()),
+            ("GET", "/api/session", Body::empty()),
+            ("GET", "/api/thumbnail?path=nope.png", Body::empty()),
+            ("POST", "/api/upload", Body::from("{}")),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "private, no-store",
+                "{uri}"
+            );
+        }
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upload")
+                    .header("content-type", "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from("not-json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+
+        for (uri, expected_location) in [
+            (
+                "/thumbnail?path=2026%2F12%2F18%2Fa.png",
+                "/api/thumbnail?path=2026%2F12%2F18%2Fa.png",
+            ),
+            ("/thumbnail", "/api/thumbnail"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::LOCATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                expected_location
+            );
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2592,7 +2734,7 @@ mod tests {
                 assert!(text.contains("function loadSession("));
                 assert!(text.contains("loadSession();"));
                 assert!(text.contains("item.thumbnail_uri"));
-                assert!(text.contains("/thumbnail?path="));
+                assert!(text.contains("/api/thumbnail?path="));
             }
         }
     }
@@ -3892,7 +4034,7 @@ mod tests {
         assert_eq!(legacy.items[0].path, "2026/12/18/image-4.png");
         assert!(legacy.items[0]
             .thumbnail_uri
-            .starts_with("/thumbnail?path="));
+            .starts_with("/api/thumbnail?path="));
         assert!(!legacy.items[0].thumbnail_uri.contains("/thumbnails/"));
         assert!(legacy.items[0].uri.starts_with("/uploads/"));
 
@@ -4023,7 +4165,7 @@ mod tests {
         assert!(json["items"][0]["thumbnail_uri"]
             .as_str()
             .unwrap()
-            .starts_with("/thumbnail?path="));
+            .starts_with("/api/thumbnail?path="));
 
         let response = app
             .oneshot(
@@ -4060,7 +4202,7 @@ mod tests {
             test_auth_state(),
             store.clone(),
         );
-        let thumbnail_uri = format!("/thumbnail?path={}", encode_query_value(relative));
+        let thumbnail_uri = format!("/api/thumbnail?path={}", encode_query_value(relative));
 
         let response = app
             .clone()
@@ -4088,6 +4230,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/thumbnail?path={}", encode_query_value(relative)))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("/api/thumbnail?path={}", encode_query_value(relative))
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
 
         let response = app
             .clone()

@@ -199,7 +199,7 @@ def upload_png(client, width, height):
     data_url = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
     response = client.request(
         "POST",
-        "/upload",
+        "/api/upload",
         {"base64_img": data_url},
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
@@ -219,10 +219,12 @@ def check_static_and_health():
     response = client.request("GET", "/healthz")
     expect_status(response, 200, "healthz")
     expect(response.json() == {"status": "ok"}, "healthz payload")
+    expect(response.header("Cache-Control") == "no-store", "healthz not cacheable")
 
     response = client.request("GET", "/readyz")
     expect_status(response, 200, "readyz")
     expect(response.json() == {"status": "ready"}, "readyz payload")
+    expect(response.header("Cache-Control") == "no-store", "readyz not cacheable")
 
     response = client.request("GET", "/")
     expect_status(response, 200, "index")
@@ -253,7 +255,7 @@ def check_static_and_health():
     expect("X-CSRF-Token" in js, "app.js sends CSRF header")
     expect("sessionStorage" not in js, "app.js must not store token in sessionStorage")
     expect("UPLOAD_TOKEN" not in js, "app.js must not reference static token")
-    expect("/thumbnail?path=" in js, "app.js uses escape-ready thumbnail URLs")
+    expect("/api/thumbnail?path=" in js, "app.js uses canonical thumbnail API URL")
     expect("item.thumbnail_uri" in js, "app.js prefers thumbnail_uri")
     expect("function loadSession(" in js, "app.js defines session bootstrap")
     expect("loadSession();" in js, "app.js invokes session bootstrap on load")
@@ -272,10 +274,34 @@ def check_unauthenticated_api():
         response.header("WWW-Authenticate") == "Bearer",
         "unauthenticated list advertises Bearer",
     )
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "API error responses are private no-store",
+    )
     expect(b"\"items\"" not in response.body, "unauthenticated list leaks data")
 
     response = create_upload(client)
     expect_status(response, 401, "unauthenticated upload")
+
+    response = client.request(
+        "POST",
+        "/api/upload",
+        {"base64_img": "data:image/png;base64,iVBORw0KGgo="},
+    )
+    expect_status(response, 401, "unauthenticated canonical upload")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "canonical upload error is private no-store",
+    )
+
+    response = client.request(
+        "GET", "/api/thumbnail?path=2026%2F12%2F18%2Fmissing.png"
+    )
+    expect_status(response, 401, "unauthenticated thumbnail")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "thumbnail error is private no-store",
+    )
 
     response = client.request("DELETE", "/api/images/nope.png")
     expect_status(response, 401, "unauthenticated delete")
@@ -300,6 +326,10 @@ def check_login_and_forced_change():
 
     response = client.request("GET", "/api/session")
     expect_status(response, 200, "session info after login")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "session info is private no-store",
+    )
     expect(
         response.json()["must_change_password"] is True,
         "session reports must change password",
@@ -502,6 +532,10 @@ def check_pagination_thumbnails_and_webp():
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
     expect_status(response, 200, "paged image list")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "paged image list is private no-store",
+    )
     first = response.json()
     expect(first["page"] == 1, "paged image list page number")
     expect(first["page_size"] == 24, "paged image list page size")
@@ -514,8 +548,8 @@ def check_pagination_thumbnails_and_webp():
     for item in first["items"]:
         expect(
             item.get("thumbnail_uri")
-            == "/thumbnail?path=" + quote(item["path"], safe=""),
-            "image item includes thumbnail_uri",
+            == "/api/thumbnail?path=" + quote(item["path"], safe=""),
+            "image item includes canonical thumbnail_uri",
         )
     page1_paths = {item["path"] for item in first["items"]}
 
@@ -573,15 +607,33 @@ def check_pagination_thumbnails_and_webp():
     expect(response.json()["items"] == [], "search without match has no items")
 
     # Thumbnails require auth and return JPEG; traversal and symlinks are rejected
-    large_thumb = f"/thumbnail?path={quote(large_rel, safe='')}"
+    large_thumb = f"/api/thumbnail?path={quote(large_rel, safe='')}"
     response = bearer.request("GET", large_thumb)
     expect_status(response, 401, "thumbnail requires auth")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "thumbnail auth error is private no-store",
+    )
     response = bearer.request(
         "GET",
-        f"/thumbnail?path={quote('../Cargo.toml', safe='')}",
+        f"/api/thumbnail?path={quote('../Cargo.toml', safe='')}",
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
     expect_status(response, 404, "thumbnail traversal rejected")
+    response = bearer.request(
+        "GET",
+        f"/thumbnail?path={quote(large_rel, safe='')}",
+    )
+    expect_status(response, 307, "legacy thumbnail redirects")
+    expect(
+        response.header("Location")
+        == f"/api/thumbnail?path={quote(large_rel, safe='')}",
+        "legacy thumbnail redirect target",
+    )
+    expect(
+        response.header("Cache-Control") == "no-store",
+        "legacy thumbnail redirect not cacheable",
+    )
     response = bearer.request(
         "GET",
         f"/thumbnails/{large_rel}",
@@ -658,7 +710,7 @@ def check_pagination_thumbnails_and_webp():
 
     # Deleting an image removes it from SQLite and invalidates its thumbnail
     removed_rel = paths[0]
-    removed_thumb = f"/thumbnail?path={quote(removed_rel, safe='')}"
+    removed_thumb = f"/api/thumbnail?path={quote(removed_rel, safe='')}"
     response = bearer.request(
         "GET", removed_thumb, auth=f"Bearer {UPLOAD_TOKEN}"
     )
@@ -770,7 +822,7 @@ def check_restart_persistence(
             )
             response = session.request(
                 "GET",
-                f"/thumbnail?path={quote(persisted_png_rel, safe='')}",
+                f"/api/thumbnail?path={quote(persisted_png_rel, safe='')}",
             )
             expect_status(response, 200, "thumbnail available after restart")
             response = session.request(

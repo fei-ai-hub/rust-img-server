@@ -162,7 +162,7 @@
   }
 
   function encodeThumbnailUri(path) {
-    return "/thumbnail?path=" + encodeURIComponent(path);
+    return "/api/thumbnail?path=" + encodeURIComponent(path);
   }
 
   function encodeApiPath(path) {
