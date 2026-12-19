@@ -6,6 +6,6 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        VERSION: "v2.0.0"
+        VERSION: "v2.0.1"
     environment:
       RUST_IMG_SERVER_AUTH_FILE: "/opt/work/data/auth.json"
