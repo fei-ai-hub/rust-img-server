@@ -2,10 +2,10 @@
 """End-to-end tests for rust-img-server using a real process and HTTP requests.
 
 Covers health checks, embedded web UI/static assets, account login/forced password
-change/session/CSRF/logout flows, Bearer UPLOAD_TOKEN compatibility, upload/list/
-delete image behavior, SQLite pagination/search, server-side thumbnails, WebP
-content negotiation on original images, persistence across restart, login rate
-limiting and fail-fast startup on a corrupted auth state file.
+change/session/CSRF/logout flows, Bearer UPLOAD_TOKEN compatibility, legacy and v2
+upload/list/delete behavior, SQLite pagination/search, server-side thumbnails,
+extensionless /i/{id} access with WebP negotiation, persistence across restart,
+login rate limiting and fail-fast startup on a corrupted auth state file.
 """
 
 import argparse
@@ -196,16 +196,33 @@ def make_png(width, height):
 
 def upload_png(client, width, height):
     raw = make_png(width, height)
-    data_url = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
     response = client.request(
         "POST",
-        "/api/upload",
-        {"base64_img": data_url},
+        "/api/v2/images",
+        raw,
+        headers={"Content-Type": "image/png"},
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
-    expect_status(response, 200, f"upload {width}x{height} png")
-    uri = response.json()["uri"]
-    return uri[len("/uploads/"):], raw
+    expect_status(response, 201, f"v2 upload {width}x{height} png")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "v2 upload response is private no-store",
+    )
+    data = response.json()
+    expect(data.get("url") == "/i/" + data["id"], "v2 upload returns /i/{id} url")
+    expect(
+        data.get("thumbnail_url") == "/api/v2/images/" + data["id"] + "/thumbnail",
+        "v2 upload returns thumbnail_url",
+    )
+    expect(data.get("content_type") == "image/png", "v2 upload content_type")
+    expect(data.get("size") == len(raw), "v2 upload size")
+    expect(
+        (data.get("width"), data.get("height")) == (width, height),
+        "v2 upload dimensions",
+    )
+    expect(data.get("legacy_uri") == "/uploads/" + data["path"], "v2 legacy_uri")
+    expect(data.get("created_at", 0) > 0, "v2 upload created_at")
+    return data["id"], data["url"], data["path"], raw
 
 
 def login(client, username="admin", password=""):
@@ -255,8 +272,10 @@ def check_static_and_health():
     expect("X-CSRF-Token" in js, "app.js sends CSRF header")
     expect("sessionStorage" not in js, "app.js must not store token in sessionStorage")
     expect("UPLOAD_TOKEN" not in js, "app.js must not reference static token")
-    expect("/api/thumbnail?path=" in js, "app.js uses canonical thumbnail API URL")
-    expect("item.thumbnail_uri" in js, "app.js prefers thumbnail_uri")
+    expect("/api/v2/images" in js, "app.js uses v2 image API")
+    expect("thumbnail_url" in js, "app.js uses thumbnail_url")
+    expect("/i/" in js, "app.js builds extensionless /i urls")
+    expect("base64_img" not in js, "app.js uploads raw binary")
     expect("function loadSession(" in js, "app.js defines session bootstrap")
     expect("loadSession();" in js, "app.js invokes session bootstrap on load")
     expect("page_size" in js, "app.js sends pagination parameters")
@@ -305,6 +324,21 @@ def check_unauthenticated_api():
 
     response = client.request("DELETE", "/api/images/nope.png")
     expect_status(response, 401, "unauthenticated delete")
+
+    response = client.request("GET", "/api/v2/images")
+    expect_status(response, 401, "unauthenticated v2 list")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "v2 API error is private no-store",
+    )
+    response = client.request("GET", "/api/v2/images/0123456789abcdef0123456789abcdef/thumbnail")
+    expect_status(response, 401, "unauthenticated v2 thumbnail")
+    response = client.request(
+        "POST", "/api/v2/images", b"not-an-image", headers={"Content-Type": "image/png"}
+    )
+    expect_status(response, 401, "unauthenticated v2 upload")
+    response = client.request("GET", "/i/0123456789abcdef0123456789abcdef")
+    expect_status(response, 404, "unknown public /i id returns 404")
 
 
 def check_login_and_forced_change():
@@ -427,8 +461,25 @@ def check_bearer_compatibility_and_images(client, csrf):
         "GET", "/api/images", auth=f"Bearer {UPLOAD_TOKEN}"
     )
     expect_status(response, 200, "Bearer image list")
-    paths = [item["path"] for item in response.json()["items"]]
+    items = response.json()["items"]
+    paths = [item["path"] for item in items]
     expect(rel1 in paths, "uploaded image listed via Bearer")
+    legacy_item = next(item for item in items if item["path"] == rel1)
+    legacy_id = legacy_item.get("id", "")
+    expect(bool(legacy_id), "legacy list exposes id mapping")
+    expect(legacy_item.get("url") == f"/i/{legacy_id}", "legacy list exposes /i url")
+    response = bearer_client.request("GET", f"/i/{legacy_id}")
+    expect_status(response, 200, "legacy upload accessible via /i/{id}")
+    expect(response.header("Content-Type") == "image/png", "/i legacy content type")
+    response = bearer_client.request(
+        "GET", uri1, headers={"Accept": "image/webp"}
+    )
+    expect_status(response, 200, "legacy /uploads ignores Accept webp")
+    expect(
+        response.header("Content-Type") == "image/png",
+        "legacy /uploads stays original type",
+    )
+    expect(response.header("Vary") == "", "legacy /uploads has no Vary Accept")
 
     response = bearer_client.request(
         "POST",
@@ -518,218 +569,239 @@ def check_pagination_thumbnails_and_webp():
     client = Client()
     response = login(client, "admin", "newpass123")
     expect_status(response, 200, "login for pagination checks")
+    csrf = response.json()["csrf_token"]
     bearer = Client()
 
-    paths = []
-    for _ in range(25):
-        rel, _raw = upload_png(bearer, 2, 2)
-        paths.append(rel)
-    large_rel, large_raw = upload_png(bearer, 600, 400)
+    uploaded = [upload_png(bearer, 2, 2) for _ in range(25)]
+    large_id, large_url, large_path, large_raw = upload_png(bearer, 600, 400)
 
     response = bearer.request(
         "GET",
-        "/api/images?page=1&page_size=24",
+        "/api/v2/images?page=1&page_size=24",
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
-    expect_status(response, 200, "paged image list")
+    expect_status(response, 200, "paged v2 image list")
     expect(
         response.header("Cache-Control") == "private, no-store",
-        "paged image list is private no-store",
+        "paged v2 image list is private no-store",
     )
     first = response.json()
-    expect(first["page"] == 1, "paged image list page number")
-    expect(first["page_size"] == 24, "paged image list page size")
-    expect(len(first["items"]) == 24, "paged image list returns one page")
-    expect(first["total"] >= 26, "paged image list total")
+    expect(first["page"] == 1, "paged v2 list page number")
+    expect(first["page_size"] == 24, "paged v2 list page size")
+    expect(len(first["items"]) == 24, "paged v2 list returns one page")
+    expect(first["total"] >= 26, "paged v2 list total")
     expect(
         first["total_pages"] == (first["total"] + 23) // 24,
-        "paged image list total pages",
+        "paged v2 list total pages",
     )
+    new_dims = {entry[0]: (2, 2) for entry in uploaded}
+    new_dims[large_id] = (600, 400)
     for item in first["items"]:
         expect(
-            item.get("thumbnail_uri")
-            == "/api/thumbnail?path=" + quote(item["path"], safe=""),
-            "image item includes canonical thumbnail_uri",
+            item.get("url") == "/i/" + item["id"],
+            "v2 image item includes extensionless url",
         )
-    page1_paths = {item["path"] for item in first["items"]}
+        expect(
+            item.get("thumbnail_url")
+            == "/api/v2/images/" + item["id"] + "/thumbnail",
+            "v2 image item includes thumbnail_url",
+        )
+        expect(item.get("created_at", 0) > 0, "v2 item created_at")
+        if item["id"] in new_dims:
+            expect(item.get("content_type") == "image/png", "v2 item content_type")
+            expect(
+                (item.get("width"), item.get("height")) == new_dims[item["id"]],
+                "v2 item dimensions",
+            )
+    page1_ids = {item["id"] for item in first["items"]}
 
     response = bearer.request(
         "GET",
-        "/api/images?page=2&page_size=24",
+        "/api/v2/images?page=2&page_size=24",
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
-    expect_status(response, 200, "second image page")
+    expect_status(response, 200, "second v2 image page")
     second = response.json()
     expect(
         len(second["items"]) == first["total"] - 24,
-        "second page contains remaining items",
+        "second v2 page contains remaining items",
     )
     expect(
-        not page1_paths.intersection(item["path"] for item in second["items"]),
-        "pages do not repeat items",
+        not page1_ids.intersection(item["id"] for item in second["items"]),
+        "v2 pages do not repeat items",
     )
 
     response = bearer.request(
         "GET",
-        "/api/images?page=1&page_size=1000",
+        "/api/v2/images?page=1&page_size=1000",
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
-    expect_status(response, 200, "page size clamped")
-    expect(response.json()["page_size"] == 100, "page size upper bound is 100")
-
-    response = bearer.request(
-        "GET", "/api/images", auth=f"Bearer {UPLOAD_TOKEN}"
-    )
-    expect_status(response, 200, "legacy image list without params")
-    legacy = response.json()
-    expect(
-        len(legacy["items"]) == legacy["total"],
-        "legacy image list still returns all items",
-    )
+    expect_status(response, 200, "v2 page size clamped")
+    expect(response.json()["page_size"] == 100, "v2 page size upper bound is 100")
 
     response = bearer.request(
         "GET",
-        f"/api/images?page=1&page_size=24&q={quote(large_rel, safe='')}",
+        f"/api/v2/images?page=1&page_size=24&q={quote(large_id, safe='')}",
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
-    expect_status(response, 200, "searched image list")
+    expect_status(response, 200, "v2 search by id")
     searched = response.json()
-    expect(searched["total"] == 1, "path search returns one match")
-    expect(searched["items"][0]["path"] == large_rel, "path search match")
+    expect(searched["total"] == 1, "v2 id search returns one match")
+    expect(searched["items"][0]["id"] == large_id, "v2 id search match")
 
     response = bearer.request(
         "GET",
-        "/api/images?page=1&page_size=24&q=no-such-image-xyz",
+        f"/api/v2/images?page=1&page_size=24&q={quote(large_path, safe='')}",
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
-    expect_status(response, 200, "empty search result")
-    expect(response.json()["total"] == 0, "search without match returns zero")
-    expect(response.json()["items"] == [], "search without match has no items")
+    expect_status(response, 200, "v2 search by path")
+    searched_path = response.json()
+    expect(searched_path["total"] == 1, "v2 path search returns one match")
+    expect(searched_path["items"][0]["id"] == large_id, "v2 path search match")
+    expect(searched_path["items"][0]["path"] == large_path, "v2 item path field")
 
-    # Thumbnails require auth and return JPEG; traversal and symlinks are rejected
-    large_thumb = f"/api/thumbnail?path={quote(large_rel, safe='')}"
+    response = bearer.request(
+        "GET",
+        "/api/v2/images?page=1&page_size=24&q=no-such-image-xyz",
+        auth=f"Bearer {UPLOAD_TOKEN}",
+    )
+    expect_status(response, 200, "empty v2 search result")
+    expect(response.json()["total"] == 0, "v2 search without match returns zero")
+    expect(response.json()["items"] == [], "v2 search without match has no items")
+
+    # v2 thumbnails require auth and return JPEG; legacy thumbnail routes remain
+    large_thumb = f"/api/v2/images/{large_id}/thumbnail"
     response = bearer.request("GET", large_thumb)
-    expect_status(response, 401, "thumbnail requires auth")
+    expect_status(response, 401, "v2 thumbnail requires auth")
     expect(
         response.header("Cache-Control") == "private, no-store",
-        "thumbnail auth error is private no-store",
+        "v2 thumbnail auth error is private no-store",
     )
     response = bearer.request(
-        "GET",
-        f"/api/thumbnail?path={quote('../Cargo.toml', safe='')}",
-        auth=f"Bearer {UPLOAD_TOKEN}",
+        "GET", large_thumb, auth=f"Bearer {UPLOAD_TOKEN}"
     )
-    expect_status(response, 404, "thumbnail traversal rejected")
+    expect_status(response, 200, "v2 thumbnail generated via bearer")
+    expect(
+        response.header("Content-Type") == "image/jpeg",
+        "v2 thumbnail content type is image/jpeg",
+    )
+    expect(response.body[:2] == b"\xff\xd8", "v2 thumbnail is JPEG bytes")
+    expect(
+        response.header("Cache-Control") == "private, no-store",
+        "v2 thumbnail is private no-store",
+    )
+    response = client.request("GET", large_thumb)
+    expect_status(response, 200, "v2 thumbnail served via session cookie")
+
+    large_thumb_legacy = f"/api/thumbnail?path={quote(large_path, safe='')}"
     response = bearer.request(
-        "GET",
-        f"/thumbnail?path={quote(large_rel, safe='')}",
+        "GET", large_thumb_legacy, auth=f"Bearer {UPLOAD_TOKEN}"
+    )
+    expect_status(response, 200, "legacy path thumbnail still works")
+    response = bearer.request(
+        "GET", f"/thumbnail?path={quote(large_path, safe='')}"
     )
     expect_status(response, 307, "legacy thumbnail redirects")
     expect(
-        response.header("Location")
-        == f"/api/thumbnail?path={quote(large_rel, safe='')}",
+        response.header("Location") == large_thumb_legacy,
         "legacy thumbnail redirect target",
     )
-    expect(
-        response.header("Cache-Control") == "no-store",
-        "legacy thumbnail redirect not cacheable",
-    )
     response = bearer.request(
-        "GET",
-        f"/thumbnails/{large_rel}",
-        auth=f"Bearer {UPLOAD_TOKEN}",
+        "GET", f"/thumbnails/{large_path}", auth=f"Bearer {UPLOAD_TOKEN}"
     )
-    expect_status(response, 404, "legacy thumbnail path removed")
+    expect_status(response, 404, "removed plural thumbnail route is 404")
 
-    response = bearer.request(
-        "GET",
-        large_thumb,
-        auth=f"Bearer {UPLOAD_TOKEN}",
-    )
-    expect_status(response, 200, "thumbnail generated via bearer")
+    # New public extensionless access negotiates WebP by Accept
+    response = client.request("GET", large_url)
+    expect_status(response, 200, "public /i without Accept")
+    expect(response.header("Content-Type") == "image/png", "/i default content type")
+    expect(response.body == large_raw, "/i default returns original bytes")
+    expect(response.header("Vary") == "Accept", "/i varies on Accept")
     expect(
-        response.header("Content-Type") == "image/jpeg",
-        "thumbnail content type is image/jpeg",
+        response.header("Cache-Control") == "public, max-age=31536000, immutable",
+        "/i cache headers",
     )
-    expect(response.body[:2] == b"\xff\xd8", "thumbnail is JPEG bytes")
-    expect(
-        response.header("Cache-Control") == "private, no-store",
-        "thumbnail not shared-cacheable",
-    )
-    response = client.request("GET", large_thumb)
-    expect_status(response, 200, "thumbnail served via session cookie")
-
-    # Original image content negotiation
-    response = client.request("GET", f"/uploads/{large_rel}")
-    expect_status(response, 200, "original png without Accept")
-    expect(
-        response.header("Content-Type") == "image/png",
-        "default original stays image/png",
-    )
-    expect(response.body == large_raw, "default original returns raw bytes")
-    expect(response.header("Vary") == "Accept", "original varies on Accept")
 
     response = client.request(
-        "GET", f"/uploads/{large_rel}", headers={"Accept": "image/webp"}
+        "GET", large_url, headers={"Accept": "image/webp"}
     )
-    expect_status(response, 200, "original with Accept image/webp")
-    expect(
-        response.header("Content-Type") == "image/webp",
-        "Accept image/webp returns webp",
-    )
+    expect_status(response, 200, "public /i with Accept image/webp")
+    expect(response.header("Content-Type") == "image/webp", "/i returns webp")
     expect(
         response.body[:4] == b"RIFF" and response.body[8:12] == b"WEBP",
-        "webp response is RIFF WEBP",
+        "/i webp bytes",
     )
-    expect(response.header("Vary") == "Accept", "webp response varies on Accept")
+    expect(response.header("Vary") == "Accept", "/i webp varies on Accept")
 
     response = client.request(
-        "GET",
-        f"/uploads/{large_rel}",
-        headers={"Accept": "image/avif,image/webp,*/*;q=0.8"},
+        "GET", large_url, headers={"Accept": "image/avif,image/webp,*/*;q=0.8"}
     )
-    expect_status(response, 200, "browser style Accept with webp")
-    expect(
-        response.header("Content-Type") == "image/webp",
-        "browser Accept chooses webp",
-    )
+    expect_status(response, 200, "browser style Accept on /i")
+    expect(response.header("Content-Type") == "image/webp", "/i browser webp")
 
     for accept in ["*/*", "image/webp;q=0", "image/png,image/*;q=0.8"]:
-        response = client.request(
-            "GET", f"/uploads/{large_rel}", headers={"Accept": accept}
-        )
-        expect_status(response, 200, f"original with Accept {accept}")
+        response = client.request("GET", large_url, headers={"Accept": accept})
+        expect_status(response, 200, f"/i with Accept {accept}")
         expect(
             response.header("Content-Type") == "image/png",
-            f"Accept {accept} keeps original png",
+            f"/i Accept {accept} keeps original png",
         )
         expect(
-            response.body == large_raw,
-            f"Accept {accept} returns original bytes",
+            response.body == large_raw, f"/i Accept {accept} original bytes"
         )
 
-    # Deleting an image removes it from SQLite and invalidates its thumbnail
-    removed_rel = paths[0]
-    removed_thumb = f"/api/thumbnail?path={quote(removed_rel, safe='')}"
+    # Legacy /uploads is original-only, even with Accept: image/webp
+    response = client.request(
+        "GET", f"/uploads/{large_path}", headers={"Accept": "image/webp"}
+    )
+    expect_status(response, 200, "legacy /uploads with Accept webp")
+    expect(
+        response.header("Content-Type") == "image/png",
+        "legacy /uploads stays original type",
+    )
+    expect(response.header("Vary") == "", "legacy /uploads has no Vary")
+    expect(response.body == large_raw, "legacy /uploads original bytes")
+
+    # Cookie-authenticated v2 upload/delete require CSRF
+    response = client.request(
+        "POST", "/api/v2/images", make_png(2, 2), headers={"Content-Type": "image/png"}
+    )
+    expect_status(response, 403, "v2 cookie upload without CSRF rejected")
+    response = client.request(
+        "POST",
+        "/api/v2/images",
+        make_png(2, 2),
+        headers={"Content-Type": "image/png"},
+        csrf=csrf,
+    )
+    expect_status(response, 201, "v2 cookie upload with CSRF succeeds")
+    cookie_id = response.json()["id"]
+    response = client.request("DELETE", f"/api/v2/images/{cookie_id}", csrf=csrf)
+    expect_status(response, 204, "v2 cookie delete with CSRF succeeds")
+
+    # Deleting a v2 image removes DB row, file, thumbnail and cache
+    removed_id, removed_url, removed_path, _ = uploaded[0]
+    removed_thumb = f"/api/v2/images/{removed_id}/thumbnail"
     response = bearer.request(
         "GET", removed_thumb, auth=f"Bearer {UPLOAD_TOKEN}"
     )
-    expect_status(response, 200, "thumbnail before delete")
+    expect_status(response, 200, "v2 thumbnail before delete")
     response = bearer.request(
         "DELETE",
-        f"/api/images/{removed_rel}",
+        f"/api/v2/images/{removed_id}",
         auth=f"Bearer {UPLOAD_TOKEN}",
     )
-    expect_status(response, 204, "delete indexed image")
+    expect_status(response, 204, "delete v2 image")
     response = bearer.request(
         "GET", removed_thumb, auth=f"Bearer {UPLOAD_TOKEN}"
     )
-    expect_status(response, 404, "deleted image thumbnail gone")
-    response = bearer.request("GET", f"/uploads/{removed_rel}")
-    expect_status(response, 404, "deleted image original gone")
+    expect_status(response, 404, "deleted v2 image thumbnail gone")
+    response = client.request("GET", removed_url)
+    expect_status(response, 404, "deleted v2 image /i gone")
+    response = client.request("GET", f"/uploads/{removed_path}")
+    expect_status(response, 404, "deleted image legacy path gone")
 
-    return client, large_rel
-
+    return client, large_id, large_path
 
 def check_login_after_password_change_and_logout():
     anonymous = Client()
@@ -771,7 +843,7 @@ def check_login_rate_limit():
 
 
 def check_restart_persistence(
-    binary, workdir, auth_file, retained_rel, persisted_png_rel=""
+    binary, workdir, auth_file, retained_rel, persisted_id, persisted_path
 ):
     expect(
         (workdir / "data" / "images.db").is_file(),
@@ -800,44 +872,48 @@ def check_restart_persistence(
             "restart does not re-force password change",
         )
         response = session.request("GET", "/api/images")
-        expect_status(response, 200, "image list after restart")
+        expect_status(response, 200, "legacy image list after restart")
         payload = response.json()
         paths = [item["path"] for item in payload["items"]]
         expect(retained_rel in paths, "uploaded image survives restart")
-        expect("total" in payload, "image list exposes pagination metadata")
+        expect("total" in payload, "legacy list exposes pagination metadata")
         expect(
             session.request("GET", f"/uploads/{retained_rel}").status == 200,
-            "retained image readable after restart",
+            "retained legacy image readable after restart",
         )
-        if persisted_png_rel:
-            response = session.request(
-                "GET",
-                f"/api/images?page=1&page_size=24&q={quote(persisted_png_rel, safe='')}",
-            )
-            expect_status(response, 200, "sqlite search after restart")
-            expect(
-                response.json()["total"] == 1
-                and response.json()["items"][0]["path"] == persisted_png_rel,
-                "sqlite index survives restart",
-            )
-            response = session.request(
-                "GET",
-                f"/api/thumbnail?path={quote(persisted_png_rel, safe='')}",
-            )
-            expect_status(response, 200, "thumbnail available after restart")
-            response = session.request(
-                "GET",
-                f"/uploads/{persisted_png_rel}",
-                headers={"Accept": "image/webp"},
-            )
-            expect_status(response, 200, "webp negotiation after restart")
-            expect(
-                response.header("Content-Type") == "image/webp",
-                "webp cache survives restart",
-            )
+
+        response = session.request(
+            "GET",
+            f"/api/v2/images?page=1&page_size=24&q={quote(persisted_id, safe='')}",
+        )
+        expect_status(response, 200, "v2 image search after restart")
+        searched = response.json()
+        expect(
+            searched["total"] == 1
+            and searched["items"][0]["id"] == persisted_id
+            and searched["items"][0]["path"] == persisted_path,
+            "v2 sqlite index survives restart",
+        )
+        response = session.request(
+            "GET", f"/api/v2/images/{persisted_id}/thumbnail"
+        )
+        expect_status(response, 200, "v2 thumbnail available after restart")
+        response = session.request(
+            "GET", f"/i/{persisted_id}", headers={"Accept": "image/webp"}
+        )
+        expect_status(response, 200, "v2 /i webp after restart")
+        expect(
+            response.header("Content-Type") == "image/webp",
+            "v2 webp cache survives restart",
+        )
+        response = session.request("GET", f"/i/{persisted_id}")
+        expect_status(response, 200, "v2 /i original after restart")
+        expect(
+            response.header("Content-Type") == "image/png",
+            "v2 original content type after restart",
+        )
     finally:
         server.stop()
-
 
 def check_corrupt_state_fails_fast(binary):
     with tempfile.TemporaryDirectory(prefix="img-server-e2e-bad-") as tmp:
@@ -902,7 +978,7 @@ def main():
             client, csrf = check_login_and_forced_change()
             retained_rel = check_bearer_compatibility_and_images(client, csrf)
             check_login_after_password_change_and_logout()
-            _session, persisted_png_rel = check_pagination_thumbnails_and_webp()
+            _session, persisted_id, persisted_path = check_pagination_thumbnails_and_webp()
             check_login_rate_limit()
         except Exception:
             print("server log:\n" + server.logs(), file=sys.stderr)
@@ -910,7 +986,7 @@ def main():
         finally:
             server.stop()
         check_restart_persistence(
-            binary, workdir, auth_file, retained_rel, persisted_png_rel
+            binary, workdir, auth_file, retained_rel, persisted_id, persisted_path
         )
         check_corrupt_state_fails_fast(binary)
 

@@ -157,16 +157,16 @@
     errorBanner.hidden = true;
   }
 
-  function encodeImageUri(path) {
-    return "/uploads/" + path.split("/").map(encodeURIComponent).join("/");
+  function imageUrl(item) {
+    return item.url || `/i/${encodeURIComponent(item.id)}`;
   }
 
-  function encodeThumbnailUri(path) {
-    return "/api/thumbnail?path=" + encodeURIComponent(path);
+  function thumbnailUrl(item) {
+    return item.thumbnail_url || `/api/v2/images/${encodeURIComponent(item.id)}/thumbnail`;
   }
 
-  function encodeApiPath(path) {
-    return "/api/images/" + path.split("/").map(encodeURIComponent).join("/");
+  function encodeV2ImagePath(id) {
+    return "/api/v2/images/" + encodeURIComponent(id);
   }
 
   function formatBytes(bytes) {
@@ -273,16 +273,18 @@
   function createImageCard(item) {
     const card = document.createElement("article");
     card.className = "image-card";
+    const originalUrl = imageUrl(item);
+    const displayPath = item.path || item.id;
 
     const thumbLink = document.createElement("a");
     thumbLink.className = "thumb-link";
-    thumbLink.href = encodeImageUri(item.path);
+    thumbLink.href = originalUrl;
     thumbLink.target = "_blank";
     thumbLink.rel = "noopener noreferrer";
 
     const image = document.createElement("img");
-    image.src = item.thumbnail_uri || encodeThumbnailUri(item.path);
-    image.alt = item.path;
+    image.src = thumbnailUrl(item);
+    image.alt = displayPath;
     image.loading = "lazy";
     image.decoding = "async";
     image.addEventListener(
@@ -292,7 +294,7 @@
           return;
         }
         image.dataset.fallback = "1";
-        image.src = encodeImageUri(item.path);
+        image.src = originalUrl;
       },
       { once: true }
     );
@@ -303,19 +305,19 @@
 
     const path = document.createElement("div");
     path.className = "image-path";
-    path.title = item.path;
-    path.textContent = item.path;
+    path.title = displayPath;
+    path.textContent = displayPath;
 
     const meta = document.createElement("div");
     meta.className = "image-meta";
-    meta.textContent = `${formatBytes(item.size)} · ${formatTime(item.modified)}`;
+    meta.textContent = `${formatBytes(item.size)} · ${formatTime(item.created_at ?? item.modified)}`;
 
     const actions = document.createElement("div");
     actions.className = "card-actions";
 
     const copyButton = createButton("复制链接", "secondary", async () => {
       try {
-        const absoluteUrl = new URL(encodeImageUri(item.path), window.location.origin).toString();
+        const absoluteUrl = new URL(originalUrl, window.location.origin).toString();
         await copyToClipboard(absoluteUrl);
         setStatus(`已复制链接：${absoluteUrl}`);
       } catch (error) {
@@ -328,13 +330,13 @@
         showError("正在上传图片，请等待上传完成后再删除");
         return;
       }
-      if (!window.confirm(`确定删除这张图片？\n${item.path}`)) {
+      if (!window.confirm(`确定删除这张图片？\n${displayPath}`)) {
         return;
       }
       deleteButton.disabled = true;
       clearError();
       try {
-        const response = await apiFetch(encodeApiPath(item.path), { method: "DELETE" });
+        const response = await apiFetch(encodeV2ImagePath(item.id), { method: "DELETE" });
         if (await handleAuthStatus(response)) {
           deleteButton.disabled = false;
           return;
@@ -342,7 +344,7 @@
         if (!response.ok) {
           throw new Error(`删除失败（HTTP ${response.status}）`);
         }
-        const removedPath = item.path;
+        const removedPath = displayPath;
         if (images.length <= 1 && page > 1) {
           page -= 1;
         }
@@ -428,7 +430,7 @@
       if (query) {
         params.set("q", query);
       }
-      const response = await apiFetch(`/api/images?${params.toString()}`);
+      const response = await apiFetch(`/api/v2/images?${params.toString()}`);
       if (await handleAuthStatus(response)) {
         return;
       }
@@ -460,8 +462,23 @@
     }
   }
 
+  function mimeForFile(file) {
+    if (ALLOWED_TYPES.has(file.type)) {
+      return file.type;
+    }
+    const ext = (file.name.split(".").pop() || "").toLowerCase();
+    const byExt = {
+      png: "image/png",
+      jpg: "image/jpeg",
+      jpeg: "image/jpeg",
+      webp: "image/webp",
+      gif: "image/gif",
+    };
+    return byExt[ext] || "";
+  }
+
   function validateFile(file) {
-    if (!ALLOWED_TYPES.has(file.type)) {
+    if (!mimeForFile(file)) {
       return "不支持的图片类型（仅支持 png/webp/jpg/jpeg/gif）";
     }
     if (file.size > MAX_IMAGE_BYTES) {
@@ -470,17 +487,8 @@
     return "";
   }
 
-  function readFileAsDataUrl(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(new Error("读取文件失败"));
-      reader.readAsDataURL(file);
-    });
-  }
-
   function mapUploadError(status) {
-    if (status === 400) {
+    if (status === 400 || status === 415) {
       return "图片格式不正确或不受支持";
     }
     if (status === 408) {
@@ -525,11 +533,10 @@
           continue;
         }
         try {
-          const dataUrl = await readFileAsDataUrl(file);
-          const response = await apiFetch("/upload", {
+          const response = await apiFetch("/api/v2/images", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ base64_img: dataUrl }),
+            headers: { "Content-Type": mimeForFile(file) },
+            body: file,
           });
           if (response.status === 401 || response.status === 403) {
             if (await handleAuthStatus(response)) {

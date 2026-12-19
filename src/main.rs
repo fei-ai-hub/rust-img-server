@@ -14,7 +14,7 @@ use axum::{
 use chrono::Local;
 use hyper::{body::HttpBody, Body, Response, StatusCode};
 use image::codecs::jpeg::JpegEncoder;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -987,58 +987,19 @@ fn accepts_webp(headers: &HeaderMap) -> bool {
     false
 }
 
-async fn serve_image(
-    Extension(store): Extension<MediaStore>,
-    Path(path): Path<String>,
-    headers: HeaderMap,
+async fn stream_original_file(
+    full_path: &std::path::Path,
+    content_type: &str,
+    vary_accept: bool,
 ) -> Response<Body> {
-    let relative_path = match sanitize_upload_path(strip_wildcard_prefix(&path)) {
-        Some(path) => path,
-        None => return not_found(),
+    let metadata = match fs::metadata(full_path).await {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => return not_found(),
     };
-    let full_path = store.uploads_root.join(&relative_path);
-    let metadata = match fs::metadata(&full_path).await {
-        Ok(metadata) => metadata,
-        Err(_) => return not_found(),
-    };
-    if !metadata.is_file() {
-        return not_found();
-    }
-
-    let extension = relative_path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if accepts_webp(&headers) && matches!(extension.as_str(), "png" | "jpg" | "jpeg") {
-        if let Ok(webp_path) = store.cached_webp(relative_path.clone()).await {
-            if let Ok(bytes) = fs::read(&webp_path).await {
-                let mut response = Response::new(Body::from(bytes));
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
-                response.headers_mut().insert(
-                    header::X_CONTENT_TYPE_OPTIONS,
-                    HeaderValue::from_static("nosniff"),
-                );
-                response.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
-                );
-                response.headers_mut().insert(
-                    HeaderName::from_static("vary"),
-                    HeaderValue::from_static("Accept"),
-                );
-                return response;
-            }
-        }
-    }
-
-    let mut file = match fs::File::open(&full_path).await {
+    let mut file = match fs::File::open(full_path).await {
         Ok(file) => file,
         Err(_) => return not_found(),
     };
-
     let (mut sender, body) = Body::channel();
     tokio::spawn(async move {
         let mut buffer = vec![0u8; FILE_STREAM_CHUNK_BYTES];
@@ -1066,10 +1027,11 @@ async fn serve_image(
     response
         .headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(metadata.len()));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(content_type_for(relative_path.to_str().unwrap_or_default())),
-    );
+    let content_type_value = HeaderValue::from_str(content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, content_type_value);
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -1078,11 +1040,86 @@ async fn serve_image(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=31536000, immutable"),
     );
-    response.headers_mut().insert(
-        HeaderName::from_static("vary"),
-        HeaderValue::from_static("Accept"),
-    );
+    if vary_accept {
+        response.headers_mut().insert(
+            HeaderName::from_static("vary"),
+            HeaderValue::from_static("Accept"),
+        );
+    }
     response
+}
+
+async fn serve_image(
+    Extension(store): Extension<MediaStore>,
+    Path(path): Path<String>,
+) -> Response<Body> {
+    let relative_path = match sanitize_upload_path(strip_wildcard_prefix(&path)) {
+        Some(path) => path,
+        None => return not_found(),
+    };
+    let full_path = store.uploads_root.join(&relative_path);
+    let content_type = content_type_for(relative_path.to_str().unwrap_or_default());
+    stream_original_file(&full_path, content_type, false).await
+}
+
+async fn serve_media_record(
+    store: &MediaStore,
+    record: &MediaRecord,
+    headers: &HeaderMap,
+) -> Response<Body> {
+    let relative_path = match sanitize_upload_path(&record.path) {
+        Some(path) => path,
+        None => return not_found(),
+    };
+    if let Err(status) = resolve_existing_upload_file(&store.uploads_root, &relative_path).await {
+        return empty_response(status);
+    }
+    let mime = if record.mime.is_empty() {
+        mime_for_format(&record.format).to_string()
+    } else {
+        record.mime.clone()
+    };
+    if matches!(mime.as_str(), "image/png" | "image/jpeg") && accepts_webp(headers) {
+        if let Ok(webp_path) = store.cached_webp(relative_path.clone()).await {
+            if let Ok(bytes) = fs::read(&webp_path).await {
+                let mut response = Response::new(Body::from(bytes));
+                let headers_mut = response.headers_mut();
+                headers_mut.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/webp"));
+                headers_mut.insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                headers_mut.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+                headers_mut.insert(
+                    HeaderName::from_static("vary"),
+                    HeaderValue::from_static("Accept"),
+                );
+                return response;
+            }
+        }
+    }
+    let full_path = store.uploads_root.join(&relative_path);
+    stream_original_file(&full_path, &mime, true).await
+}
+
+async fn serve_public_image(
+    Extension(store): Extension<MediaStore>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let raw_id = strip_wildcard_prefix(&id);
+    let record = match store.lookup_by_id(raw_id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return not_found(),
+        Err(error) => {
+            eprintln!("failed to lookup image {}: {}", raw_id, error);
+            return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    serve_media_record(&store, &record, &headers).await
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1238,6 +1275,134 @@ fn decode_image(payload: &str, max: usize) -> Result<Vec<u8>, StatusCode> {
     Ok(data)
 }
 
+fn mime_from_content_type(headers: &HeaderMap) -> Option<&'static str> {
+    let raw = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let mime = raw.split(';').next()?.trim().to_ascii_lowercase();
+    match mime.as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn inspect_image_bytes(
+    body: &[u8],
+    declared_mime: &str,
+) -> Result<(&'static str, &'static str, u32, u32), StatusCode> {
+    if body.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let format = image::guess_format(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let (extension, actual_mime) = match format {
+        image::ImageFormat::Png => ("png", "image/png"),
+        image::ImageFormat::Jpeg => ("jpg", "image/jpeg"),
+        image::ImageFormat::Gif => ("gif", "image/gif"),
+        image::ImageFormat::WebP => ("webp", "image/webp"),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    if actual_mime != declared_mime {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let image = image::load_from_memory(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if image.width() == 0 || image.height() == 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok((extension, actual_mime, image.width(), image.height()))
+}
+
+async fn upload_v2(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    _permit: UploadPermit,
+    headers: HeaderMap,
+    UploadBody(body): UploadBody,
+) -> Response<Body> {
+    let declared_mime = match mime_from_content_type(&headers) {
+        Some(mime) => mime,
+        None => return empty_response(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+    };
+    if body.len() > MAX_IMAGE_BYTES {
+        return empty_response(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    match upload_v2_inner(store, &body, declared_mime).await {
+        Ok(item) => json_response(StatusCode::CREATED, &item, None),
+        Err(status) => empty_response(status),
+    }
+}
+
+async fn upload_v2_inner(
+    store: MediaStore,
+    body: &[u8],
+    declared_mime: &'static str,
+) -> Result<ImageV2Item, StatusCode> {
+    let (extension, mime, width, height) = inspect_image_bytes(body, declared_mime)?;
+    let now = Local::now()
+        .format("%Y-%m-%d")
+        .to_string()
+        .replace('-', "/");
+    let id = Uuid::new_v4().to_simple().to_string();
+    let file_name = format!("{}.{}", id, extension);
+    let relative = format!("{}/{}", now, file_name);
+    let base_path = store.uploads_root.join(&now);
+    fs::create_dir_all(&base_path).await.map_err(|error| {
+        eprintln!(
+            "failed to create upload directory {}: {}",
+            base_path.display(),
+            error
+        );
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let file_path = base_path.join(&file_name);
+    fs::write(&file_path, body).await.map_err(|error| {
+        eprintln!("failed to write {}: {}", file_path.display(), error);
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let metadata = match fs::metadata(&file_path).await {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            eprintln!("failed to stat {}: {}", file_path.display(), error);
+            let _ = fs::remove_file(&file_path).await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    let size = metadata.len();
+    let modified = modified_seconds(&metadata);
+    let store_for_insert = store.clone();
+    let id_for_insert = id.clone();
+    let relative_for_insert = relative.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        store_for_insert.insert_media_record(
+            &id_for_insert,
+            &relative_for_insert,
+            mime,
+            extension,
+            size,
+            modified,
+            width,
+            height,
+        )
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Err(error) = result {
+        eprintln!("failed to index uploaded image: {}", error);
+        let _ = fs::remove_file(&file_path).await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    Ok(ImageV2Item::from_record(MediaRecord {
+        id,
+        path: relative,
+        format: extension.to_string(),
+        mime: mime.to_string(),
+        size,
+        modified,
+        width,
+        height,
+    }))
+}
+
 async fn upload(
     Extension(store): Extension<MediaStore>,
     _auth: ApiAuth,
@@ -1329,25 +1494,125 @@ const THUMBNAIL_JPEG_QUALITY: u8 = 75;
 const WEBP_QUALITY: f32 = 80.0;
 const TRANSFORM_CONCURRENCY: usize = 2;
 
+fn mime_for_format(format: &str) -> &'static str {
+    match format.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn legacy_id_for_path(path: &str) -> String {
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    match Uuid::parse_str(stem) {
+        Ok(uuid) => uuid.to_simple().to_string(),
+        Err(_) => Uuid::new_v4().to_simple().to_string(),
+    }
+}
+
+fn is_valid_media_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn modified_seconds(metadata: &std::fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn file_dimensions(path: &std::path::Path) -> (u32, u32) {
+    image::image_dimensions(path).unwrap_or((0, 0))
+}
+
 #[derive(Debug, Serialize)]
 struct ImageItem {
+    id: String,
     path: String,
     uri: String,
+    url: String,
     thumbnail_uri: String,
     size: u64,
     modified: u64,
 }
 
 impl ImageItem {
-    fn new(path: String, size: u64, modified: u64) -> Self {
+    fn new(id: String, path: String, size: u64, modified: u64) -> Self {
+        let url = format!("/i/{}", id);
         Self {
             uri: format!("/uploads/{}", path),
             thumbnail_uri: format!("/api/thumbnail?path={}", encode_query_value(&path)),
             path,
+            url,
+            id,
             size,
             modified,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct MediaRecord {
+    id: String,
+    path: String,
+    format: String,
+    mime: String,
+    size: u64,
+    modified: u64,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct ImageV2Item {
+    id: String,
+    url: String,
+    thumbnail_url: String,
+    path: String,
+    legacy_uri: String,
+    content_type: String,
+    size: u64,
+    width: u32,
+    height: u32,
+    created_at: u64,
+}
+
+impl ImageV2Item {
+    fn from_record(record: MediaRecord) -> Self {
+        let content_type = if record.mime.is_empty() {
+            mime_for_format(&record.format).to_string()
+        } else {
+            record.mime
+        };
+        Self {
+            url: format!("/i/{}", record.id),
+            thumbnail_url: format!("/api/v2/images/{}/thumbnail", record.id),
+            legacy_uri: format!("/uploads/{}", record.path),
+            content_type,
+            size: record.size,
+            width: record.width,
+            height: record.height,
+            created_at: record.modified,
+            path: record.path,
+            id: record.id,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ImageListV2Resp {
+    items: Vec<ImageV2Item>,
+    total: u64,
+    page: u32,
+    page_size: u32,
+    total_pages: u32,
 }
 
 fn encode_query_value(value: &str) -> String {
@@ -1381,6 +1646,8 @@ struct ImageListQuery {
     q: Option<String>,
 }
 
+type StoredMediaRow = (i64, i64, String, Option<String>, Option<String>, i64, i64);
+
 #[derive(Clone)]
 struct MediaStore {
     uploads_root: Arc<PathBuf>,
@@ -1402,12 +1669,56 @@ fn configure_media_connection(conn: &Connection) -> Result<(), String> {
              path TEXT PRIMARY KEY,
              size INTEGER NOT NULL,
              modified INTEGER NOT NULL,
-             format TEXT NOT NULL
+             format TEXT NOT NULL,
+             id TEXT,
+             mime TEXT,
+             width INTEGER NOT NULL DEFAULT 0,
+             height INTEGER NOT NULL DEFAULT 0
          );
          CREATE INDEX IF NOT EXISTS idx_images_order
              ON images(modified DESC, path ASC);",
     )
     .map_err(|error| format!("failed to initialize sqlite schema: {}", error))?;
+    migrate_media_columns(conn)?;
+    Ok(())
+}
+
+fn migrate_media_columns(conn: &Connection) -> Result<(), String> {
+    let mut columns = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(images)")
+            .map_err(|error| format!("failed to inspect images schema: {}", error))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|error| format!("failed to read images schema: {}", error))?;
+        for row in rows {
+            columns.insert(row.map_err(|error| format!("failed to read schema row: {}", error))?);
+        }
+    }
+    let migrations = [
+        ("id", "ALTER TABLE images ADD COLUMN id TEXT"),
+        ("mime", "ALTER TABLE images ADD COLUMN mime TEXT"),
+        (
+            "width",
+            "ALTER TABLE images ADD COLUMN width INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "height",
+            "ALTER TABLE images ADD COLUMN height INTEGER NOT NULL DEFAULT 0",
+        ),
+    ];
+    for (column, sql) in migrations {
+        if !columns.contains(column) {
+            conn.execute(sql, [])
+                .map_err(|error| format!("failed to add images.{} column: {}", column, error))?;
+        }
+    }
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_images_id ON images(id)",
+        [],
+    )
+    .map_err(|error| format!("failed to create images id index: {}", error))?;
     Ok(())
 }
 
@@ -1569,6 +1880,10 @@ impl MediaStore {
 
     fn reconcile(&self) -> Result<(), String> {
         let live = scan_upload_files(&self.uploads_root)?;
+        let live_by_path: HashMap<String, (i64, i64, String)> = live
+            .into_iter()
+            .map(|(path, size, modified, format)| (path, (size, modified, format)))
+            .collect();
         let mut conn = self
             .db
             .lock()
@@ -1576,10 +1891,10 @@ impl MediaStore {
         let tx = conn
             .transaction()
             .map_err(|error| format!("failed to start sqlite transaction: {}", error))?;
-        let mut existing: HashMap<String, (i64, i64, String)> = HashMap::new();
+        let mut existing: HashMap<String, StoredMediaRow> = HashMap::new();
         {
             let mut stmt = tx
-                .prepare("SELECT path, size, modified, format FROM images")
+                .prepare("SELECT path, size, modified, format, id, mime, width, height FROM images")
                 .map_err(|error| format!("failed to query images: {}", error))?;
             let rows = stmt
                 .query_map([], |row| {
@@ -1589,6 +1904,10 @@ impl MediaStore {
                             row.get::<_, i64>(1)?,
                             row.get::<_, i64>(2)?,
                             row.get::<_, String>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, i64>(7)?,
                         ),
                     ))
                 })
@@ -1599,33 +1918,86 @@ impl MediaStore {
                 existing.insert(path, value);
             }
         }
-        let mut live_set = HashSet::new();
-        for (path, size, modified, format) in &live {
-            live_set.insert(path.clone());
-            let changed = existing
-                .get(path)
-                .map(|(old_size, old_modified, old_format)| {
-                    old_size != size || old_modified != modified || old_format != format
+        for path in existing.keys() {
+            if !live_by_path.contains_key(path) {
+                tx.execute("DELETE FROM images WHERE path = ?1", params![path])
+                    .map_err(|error| format!("failed to delete stale image {}: {}", path, error))?;
+            }
+        }
+        let mut used_ids: HashSet<String> = existing
+            .iter()
+            .filter(|(path, _)| live_by_path.contains_key(*path))
+            .filter_map(|(_, value)| value.3.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        for (path, (size, modified, format)) in &live_by_path {
+            let old = existing.get(path);
+            let old_id = old
+                .and_then(|value| value.3.clone())
+                .filter(|id| !id.is_empty());
+            let id = match old_id {
+                Some(id) => id,
+                None => {
+                    let mut candidate = legacy_id_for_path(path);
+                    if used_ids.contains(&candidate) {
+                        candidate = Uuid::new_v4().to_simple().to_string();
+                    }
+                    candidate
+                }
+            };
+            let mime = match old {
+                Some(value)
+                    if value.2 == *format
+                        && value.4.as_deref().map(|m| !m.is_empty()).unwrap_or(false) =>
+                {
+                    value.4.clone().unwrap_or_default()
+                }
+                _ => mime_for_format(format).to_string(),
+            };
+            let dimensions_changed = old
+                .map(|value| {
+                    value.0 != *size
+                        || value.1 != *modified
+                        || value.2 != *format
+                        || value.5 <= 0
+                        || value.6 <= 0
+                })
+                .unwrap_or(true);
+            let (width, height) = if dimensions_changed {
+                file_dimensions(&self.uploads_root.join(path))
+            } else if let Some(value) = old {
+                (value.5.max(0) as u32, value.6.max(0) as u32)
+            } else {
+                (0, 0)
+            };
+            let changed = old
+                .map(|value| {
+                    value.0 != *size
+                        || value.1 != *modified
+                        || value.2 != *format
+                        || value.3.as_deref() != Some(id.as_str())
+                        || value.4.as_deref() != Some(mime.as_str())
+                        || value.5 != width as i64
+                        || value.6 != height as i64
                 })
                 .unwrap_or(true);
             if changed {
                 tx.execute(
-                    "INSERT INTO images(path, size, modified, format)
-                     VALUES (?1, ?2, ?3, ?4)
+                    "INSERT INTO images(path, size, modified, format, id, mime, width, height)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT(path) DO UPDATE SET
                          size = excluded.size,
                          modified = excluded.modified,
-                         format = excluded.format",
-                    params![path, size, modified, format],
+                         format = excluded.format,
+                         id = excluded.id,
+                         mime = excluded.mime,
+                         width = excluded.width,
+                         height = excluded.height",
+                    params![path, size, modified, format, id, mime, width, height],
                 )
                 .map_err(|error| format!("failed to upsert image {}: {}", path, error))?;
             }
-        }
-        for path in existing.keys() {
-            if !live_set.contains(path) {
-                tx.execute("DELETE FROM images WHERE path = ?1", params![path])
-                    .map_err(|error| format!("failed to delete stale image {}: {}", path, error))?;
-            }
+            used_ids.insert(id);
         }
         tx.commit()
             .map_err(|error| format!("failed to commit reconcile: {}", error))?;
@@ -1646,32 +2018,124 @@ impl MediaStore {
         if !metadata.is_file() {
             return Err(format!("uploaded path is not a file: {}", relative));
         }
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs() as i64)
-            .unwrap_or(0);
+        let modified = modified_seconds(&metadata) as i64;
         let format = relative_path
             .extension()
             .and_then(|extension| extension.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
+        let mime = mime_for_format(&format);
+        let (width, height) = file_dimensions(&full_path);
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "media db lock poisoned".to_string())?;
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT COALESCE(id, '') FROM images WHERE path = ?1",
+                params![relative],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("failed to read existing image id: {}", error))?;
+        let id = existing_id
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| legacy_id_for_path(relative));
+        conn.execute(
+            "INSERT INTO images(path, size, modified, format, id, mime, width, height)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(path) DO UPDATE SET
+                 size = excluded.size,
+                 modified = excluded.modified,
+                 format = excluded.format,
+                 id = excluded.id,
+                 mime = excluded.mime,
+                 width = excluded.width,
+                 height = excluded.height",
+            params![
+                relative,
+                metadata.len() as i64,
+                modified,
+                format,
+                id,
+                mime,
+                width,
+                height
+            ],
+        )
+        .map_err(|error| format!("failed to index uploaded image {}: {}", relative, error))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_media_record(
+        &self,
+        id: &str,
+        relative: &str,
+        mime: &str,
+        format: &str,
+        size: u64,
+        modified: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
         let conn = self
             .db
             .lock()
             .map_err(|_| "media db lock poisoned".to_string())?;
         conn.execute(
-            "INSERT INTO images(path, size, modified, format)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(path) DO UPDATE SET
-                 size = excluded.size,
-                 modified = excluded.modified,
-                 format = excluded.format",
-            params![relative, metadata.len() as i64, modified, format],
+            "INSERT INTO images(path, size, modified, format, id, mime, width, height)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                relative,
+                size as i64,
+                modified as i64,
+                format,
+                id,
+                mime,
+                width,
+                height
+            ],
         )
-        .map_err(|error| format!("failed to index uploaded image {}: {}", relative, error))?;
+        .map_err(|error| format!("failed to insert media record {}: {}", id, error))?;
         Ok(())
+    }
+
+    fn lookup_by_id(&self, id: &str) -> Result<Option<MediaRecord>, String> {
+        if !is_valid_media_id(id) {
+            return Ok(None);
+        }
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "media db lock poisoned".to_string())?;
+        let record = conn
+            .query_row(
+                "SELECT id, path, format, COALESCE(mime, ''), size, modified,
+                        COALESCE(width, 0), COALESCE(height, 0)
+                 FROM images WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(MediaRecord {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        format: row.get(2)?,
+                        mime: row.get(3)?,
+                        size: row.get::<_, i64>(4)?.max(0) as u64,
+                        modified: row.get::<_, i64>(5)?.max(0) as u64,
+                        width: row.get::<_, i64>(6)?.max(0) as u32,
+                        height: row.get::<_, i64>(7)?.max(0) as u32,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|error| format!("failed to lookup media id {}: {}", id, error))?;
+        Ok(record.map(|mut record| {
+            if record.mime.is_empty() {
+                record.mime = mime_for_format(&record.format).to_string();
+            }
+            record
+        }))
     }
 
     fn remove_relative(&self, relative: &str) {
@@ -1702,7 +2166,15 @@ impl MediaStore {
             .map_err(|_| "media db lock poisoned".to_string())?;
 
         let map_item = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ImageItem> {
+            let id = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+            let id = if id.is_empty() {
+                // 旧库兼容兜底；正常启动迁移后不应出现空 ID。
+                Uuid::new_v4().to_simple().to_string()
+            } else {
+                id
+            };
             Ok(ImageItem::new(
+                id,
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?.max(0) as u64,
                 row.get::<_, i64>(2)?.max(0) as u64,
@@ -1711,7 +2183,9 @@ impl MediaStore {
 
         if legacy {
             let mut stmt = conn
-                .prepare("SELECT path, size, modified FROM images ORDER BY modified DESC, path ASC")
+                .prepare(
+                    "SELECT path, size, modified, id FROM images ORDER BY modified DESC, path ASC",
+                )
                 .map_err(|error| format!("failed to prepare image query: {}", error))?;
             let rows = stmt
                 .query_map([], map_item)
@@ -1742,7 +2216,7 @@ impl MediaStore {
             let offset = (page as i64 - 1) * page_size as i64;
             let mut stmt = conn
                 .prepare(
-                    "SELECT path, size, modified FROM images
+                    "SELECT path, size, modified, id FROM images
                      WHERE path LIKE ?1 ESCAPE '\\'
                      ORDER BY modified DESC, path ASC LIMIT ?2 OFFSET ?3",
                 )
@@ -1762,7 +2236,7 @@ impl MediaStore {
             let offset = (page as i64 - 1) * page_size as i64;
             let mut stmt = conn
                 .prepare(
-                    "SELECT path, size, modified FROM images
+                    "SELECT path, size, modified, id FROM images
                      ORDER BY modified DESC, path ASC LIMIT ?1 OFFSET ?2",
                 )
                 .map_err(|error| format!("failed to prepare paged query: {}", error))?;
@@ -1781,6 +2255,100 @@ impl MediaStore {
             total.div_ceil(page_size as u64) as u32
         };
         Ok(ImageListResp {
+            items,
+            total,
+            page,
+            page_size,
+            total_pages,
+        })
+    }
+
+    fn query_images_v2(&self, query: &ImageListQuery) -> Result<ImageListV2Resp, String> {
+        let trimmed_q = query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let page = query.page.unwrap_or(1).max(1);
+        let page_size = query
+            .page_size
+            .unwrap_or(DEFAULT_PAGE_SIZE)
+            .clamp(1, MAX_PAGE_SIZE);
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "media db lock poisoned".to_string())?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<MediaRecord> {
+            let id = row.get::<_, Option<String>>(0)?.unwrap_or_default();
+            let path = row.get::<_, String>(1)?;
+            let id = if id.is_empty() {
+                legacy_id_for_path(&path)
+            } else {
+                id
+            };
+            Ok(MediaRecord {
+                id,
+                path,
+                format: row.get(2)?,
+                mime: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                size: row.get::<_, i64>(4)?.max(0) as u64,
+                modified: row.get::<_, i64>(5)?.max(0) as u64,
+                width: row.get::<_, i64>(6)?.max(0) as u32,
+                height: row.get::<_, i64>(7)?.max(0) as u32,
+            })
+        };
+        let offset = (page as i64 - 1) * page_size as i64;
+        let (total, rows) = if let Some(q) = trimmed_q {
+            let pattern = format!("%{}%", escape_like(q));
+            let total: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM images
+                     WHERE path LIKE ?1 ESCAPE '\\' OR COALESCE(id, '') LIKE ?1 ESCAPE '\\'",
+                    params![pattern],
+                    |row| row.get(0),
+                )
+                .map_err(|error| format!("failed to count images: {}", error))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, path, format, mime, size, modified, width, height FROM images
+                     WHERE path LIKE ?1 ESCAPE '\\' OR COALESCE(id, '') LIKE ?1 ESCAPE '\\'
+                     ORDER BY modified DESC, path ASC LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(|error| format!("failed to prepare searched query: {}", error))?;
+            let rows = stmt
+                .query_map(params![pattern, page_size as i64, offset], map_row)
+                .map_err(|error| format!("failed to query searched images: {}", error))?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row.map_err(|error| format!("failed to read image: {}", error))?);
+            }
+            (total.max(0) as u64, items)
+        } else {
+            let total: i64 = conn
+                .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))
+                .map_err(|error| format!("failed to count images: {}", error))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, path, format, mime, size, modified, width, height FROM images
+                     ORDER BY modified DESC, path ASC LIMIT ?1 OFFSET ?2",
+                )
+                .map_err(|error| format!("failed to prepare paged query: {}", error))?;
+            let rows = stmt
+                .query_map(params![page_size as i64, offset], map_row)
+                .map_err(|error| format!("failed to query paged images: {}", error))?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row.map_err(|error| format!("failed to read image: {}", error))?);
+            }
+            (total.max(0) as u64, items)
+        };
+        let items = rows.into_iter().map(ImageV2Item::from_record).collect();
+        let total_pages = if total == 0 {
+            0
+        } else {
+            total.div_ceil(page_size as u64) as u32
+        };
+        Ok(ImageListV2Resp {
             items,
             total,
             page,
@@ -2061,6 +2629,9 @@ fn api_router() -> Router {
         .route("/images/*path", delete(delete_image))
         .route("/upload", post(upload))
         .route("/thumbnail", get(thumbnail_image))
+        .route("/v2/images", get(list_images_v2).post(upload_v2))
+        .route("/v2/images/:id", delete(delete_image_v2))
+        .route("/v2/images/:id/thumbnail", get(thumbnail_image_v2))
         .route(
             "/session",
             get(session_info).post(session_login).delete(session_logout),
@@ -2138,7 +2709,12 @@ async fn list_images_in(root: &std::path::Path) -> Result<Vec<ImageItem>, Status
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|duration| duration.as_secs())
                 .unwrap_or(0);
-            items.push(ImageItem::new(relative_path, metadata.len(), modified));
+            items.push(ImageItem::new(
+                legacy_id_for_path(&relative_path),
+                relative_path,
+                metadata.len(),
+                modified,
+            ));
         }
     }
 
@@ -2211,6 +2787,60 @@ async fn delete_image(
     empty_response(StatusCode::NO_CONTENT)
 }
 
+async fn list_images_v2(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Query(query): Query<ImageListQuery>,
+) -> Response<Body> {
+    match store.query_images_v2(&query) {
+        Ok(response) => json_response(StatusCode::OK, &response, None),
+        Err(error) => {
+            eprintln!("failed to list v2 images: {}", error);
+            empty_response(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+async fn delete_image_v2(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Path(id): Path<String>,
+) -> Response<Body> {
+    let record = match store.lookup_by_id(&id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return empty_response(StatusCode::NOT_FOUND),
+        Err(error) => {
+            eprintln!("failed to lookup image {}: {}", id, error);
+            return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    if let Err(status) = delete_image_in(&store.uploads_root, &record.path).await {
+        return empty_response(status);
+    }
+    let store_for_cleanup = store.clone();
+    let path_for_cleanup = record.path.clone();
+    let _ =
+        tokio::task::spawn_blocking(move || store_for_cleanup.remove_relative(&path_for_cleanup))
+            .await;
+    empty_response(StatusCode::NO_CONTENT)
+}
+
+async fn thumbnail_image_v2(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Path(id): Path<String>,
+) -> Response<Body> {
+    let record = match store.lookup_by_id(&id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return empty_response(StatusCode::NOT_FOUND),
+        Err(error) => {
+            eprintln!("failed to lookup image {}: {}", id, error);
+            return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    thumbnail_image_impl(&store, &record.path).await
+}
+
 fn health_response(value: serde_json::Value) -> Response<Body> {
     let mut response = json_response(StatusCode::OK, &value, None);
     response
@@ -2278,6 +2908,7 @@ async fn main() {
         .route("/upload", post(upload))
         .route("/thumbnail", get(legacy_thumbnail_redirect))
         .route("/uploads/*path", get(serve_image))
+        .route("/i/*id", get(serve_public_image))
         .nest("/api", api_router())
         .layer(AddExtensionLayer::new(token))
         .layer(AddExtensionLayer::new(auth_state))
@@ -2475,6 +3106,7 @@ mod tests {
             .route("/upload", post(upload))
             .route("/thumbnail", get(legacy_thumbnail_redirect))
             .route("/uploads/*path", get(serve_image))
+            .route("/i/*id", get(serve_public_image))
             .nest("/api", api_router())
             .layer(AddExtensionLayer::new(TokenConfig(Arc::new(
                 token.to_string(),
@@ -2733,8 +3365,10 @@ mod tests {
                 assert!(text.contains("X-CSRF-Token"));
                 assert!(text.contains("function loadSession("));
                 assert!(text.contains("loadSession();"));
-                assert!(text.contains("item.thumbnail_uri"));
-                assert!(text.contains("/api/thumbnail?path="));
+                assert!(text.contains("item.thumbnail_url"));
+                assert!(text.contains("/api/v2/images"));
+                assert!(text.contains("/i/"));
+                assert!(!text.contains("base64_img"));
             }
         }
     }
@@ -4194,6 +4828,10 @@ mod tests {
         fs::create_dir_all(source.parent().unwrap()).await.unwrap();
         fs::write(&source, sample_png(900, 600)).await.unwrap();
         store.index_relative(relative).unwrap();
+        let v2_list = store.query_images_v2(&ImageListQuery::default()).unwrap();
+        let media_id = v2_list.items[0].id.clone();
+        let media_uri = format!("/i/{}", media_id);
+        let v2_thumb_uri = format!("/api/v2/images/{}/thumbnail", media_id);
         let thumb_path = cache_file_path(&store.thumb_dir, std::path::Path::new(relative), "jpg");
         let webp_path = cache_file_path(&store.webp_dir, std::path::Path::new(relative), "webp");
         let app = app_with_token_limiter_auth_media(
@@ -4285,6 +4923,41 @@ mod tests {
         assert_eq!(thumb.width(), THUMBNAIL_MAX_SIDE);
         assert!(thumb_path.exists());
 
+        // v2 缩略图鉴权与返回
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&v2_thumb_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&v2_thumb_uri)
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/jpeg"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+
         // source updated -> regenerate
         fs::write(&source, sample_png(100, 50)).await.unwrap();
         use std::time::{Duration as StdDuration, SystemTime};
@@ -4311,7 +4984,7 @@ mod tests {
         let thumb = image::load_from_memory(&body).unwrap();
         assert_eq!((thumb.width(), thumb.height()), (100, 50));
 
-        // WebP negotiation on original
+        // 旧 /uploads 路径降级为只返回原图，不再协商 WebP 或发送 Vary
         let original = fs::read(&source).await.unwrap();
         let response = app
             .clone()
@@ -4329,10 +5002,7 @@ mod tests {
             response.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/png"
         );
-        assert_eq!(
-            response.headers().get("vary").unwrap().to_str().unwrap(),
-            "Accept"
-        );
+        assert!(response.headers().get("vary").is_none());
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[..], original.as_slice());
 
@@ -4342,6 +5012,55 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri(format!("/uploads/{}", relative))
+                    .header(header::ACCEPT, "image/webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], original.as_slice());
+        assert!(!webp_path.exists());
+
+        // 新 /i/{id}：原图/WebP 内容协商与回退
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&media_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            response.headers().get("vary").unwrap().to_str().unwrap(),
+            "Accept"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], original.as_slice());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&media_uri)
                     .header(header::ACCEPT, "image/webp")
                     .body(Body::empty())
                     .unwrap(),
@@ -4369,7 +5088,7 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .method("GET")
-                        .uri(format!("/uploads/{}", relative))
+                        .uri(&media_uri)
                         .header(header::ACCEPT, accept)
                         .body(Body::empty())
                         .unwrap(),
@@ -4389,7 +5108,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("DELETE")
-                    .uri(format!("/api/images/{}", relative))
+                    .uri(format!("/api/v2/images/{}", media_id))
                     .header(header::AUTHORIZATION, "Bearer secret")
                     .body(Body::empty())
                     .unwrap(),
@@ -4406,6 +5125,30 @@ mod tests {
                 .total,
             0
         );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&media_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&v2_thumb_uri)
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let _ = fs::remove_dir_all(&base).await;
     }
 
@@ -4419,6 +5162,31 @@ mod tests {
             .unwrap();
         let gif_bytes = base64::decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==").unwrap();
         fs::write(&gif_path, &gif_bytes).await.unwrap();
+        store.index_relative(gif_relative).unwrap();
+        let webp_relative = "2026/12/18/already.webp";
+        let already = webp::Encoder::from_rgb(&[255, 0, 0], 1, 1)
+            .encode_simple(false, 80.0)
+            .unwrap();
+        let already_bytes: &[u8] = &already;
+        let webp_path = store.uploads_root.join(webp_relative);
+        fs::write(&webp_path, already_bytes).await.unwrap();
+        store.index_relative(webp_relative).unwrap();
+        let items = store
+            .query_images_v2(&ImageListQuery::default())
+            .unwrap()
+            .items;
+        let gif_id = items
+            .iter()
+            .find(|item| item.path == gif_relative)
+            .unwrap()
+            .id
+            .clone();
+        let webp_id = items
+            .iter()
+            .find(|item| item.path == webp_relative)
+            .unwrap()
+            .id
+            .clone();
         let app = app_with_token_limiter_auth_media(
             "secret",
             UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
@@ -4430,7 +5198,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("/uploads/{}", gif_relative))
+                    .uri(format!("/i/{}", gif_id))
                     .header(header::ACCEPT, "image/webp")
                     .body(Body::empty())
                     .unwrap(),
@@ -4444,19 +5212,12 @@ mod tests {
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[..], gif_bytes.as_slice());
 
-        let webp_relative = "2026/12/18/already.webp";
-        let already = webp::Encoder::from_rgb(&[255, 0, 0], 1, 1)
-            .encode_simple(false, 80.0)
-            .unwrap();
-        let already_bytes: &[u8] = &already;
-        let webp_path = store.uploads_root.join(webp_relative);
-        fs::write(&webp_path, already_bytes).await.unwrap();
         let response = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("/uploads/{}", webp_relative))
+                    .uri(format!("/i/{}", webp_id))
                     .header(header::ACCEPT, "image/webp")
                     .body(Body::empty())
                     .unwrap(),
@@ -4483,6 +5244,13 @@ mod tests {
         let png_path = store.uploads_root.join(png_relative);
         let png_bytes = sample_png(4, 4);
         fs::write(&png_path, &png_bytes).await.unwrap();
+        bad_store.index_relative(png_relative).unwrap();
+        let png_id = bad_store
+            .query_images_v2(&ImageListQuery::default())
+            .unwrap()
+            .items[0]
+            .id
+            .clone();
         let bad_app = app_with_token_limiter_auth_media(
             "secret",
             UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
@@ -4493,7 +5261,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri(format!("/uploads/{}", png_relative))
+                    .uri(format!("/i/{}", png_id))
                     .header(header::ACCEPT, "image/webp")
                     .body(Body::empty())
                     .unwrap(),
@@ -4507,6 +5275,473 @@ mod tests {
         );
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(&body[..], png_bytes.as_slice());
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    fn v2_upload_request(content_type: Option<&str>, body: Vec<u8>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/v2/images")
+            .header(header::AUTHORIZATION, "Bearer secret");
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        builder.body(Body::from(body)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn v2_upload_list_access_thumbnail_and_delete() {
+        let (store, base) = temp_media_store();
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            test_auth_state(),
+            store.clone(),
+        );
+        let png = sample_png(900, 600);
+        let response = app
+            .clone()
+            .oneshot(v2_upload_request(Some("image/png"), png.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = json["id"].as_str().unwrap().to_string();
+        assert!(is_valid_media_id(&id));
+        assert_eq!(json["url"], format!("/i/{}", id));
+        assert_eq!(
+            json["thumbnail_url"],
+            format!("/api/v2/images/{}/thumbnail", id)
+        );
+        assert_eq!(json["content_type"], "image/png");
+        assert_eq!(json["size"], png.len() as u64);
+        assert_eq!(json["width"], 900);
+        assert_eq!(json["height"], 600);
+        let path = json["path"].as_str().unwrap().to_string();
+        assert!(path.ends_with(&format!("{}.png", id)));
+        assert_eq!(json["legacy_uri"], format!("/uploads/{}", path));
+
+        // 公开新访问接口
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/i/{}", id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            response.headers().get("vary").unwrap().to_str().unwrap(),
+            "Accept"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], png.as_slice());
+
+        // v2 列表鉴权与元数据
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/images")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/images?page=1&page_size=24")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["total"], 1);
+        assert_eq!(json["page"], 1);
+        assert_eq!(json["page_size"], 24);
+        assert_eq!(json["total_pages"], 1);
+        assert_eq!(json["items"][0]["id"], id);
+        assert_eq!(json["items"][0]["url"], format!("/i/{}", id));
+        assert_eq!(
+            json["items"][0]["thumbnail_url"],
+            format!("/api/v2/images/{}/thumbnail", id)
+        );
+        assert_eq!(json["items"][0]["content_type"], "image/png");
+        assert_eq!(json["items"][0]["width"], 900);
+        assert_eq!(json["items"][0]["height"], 600);
+        assert_eq!(json["items"][0]["path"], path);
+
+        for query in [
+            format!("/api/v2/images?q={}", id),
+            format!("/api/v2/images?q={}", encode_query_value(&path)),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(query)
+                        .header(header::AUTHORIZATION, "Bearer secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["total"], 1);
+        }
+
+        // v2 缩略图
+        let thumb_uri = format!("/api/v2/images/{}/thumbnail", id);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&thumb_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&thumb_uri)
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/jpeg"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+
+        // v2 删除清理记录与原图
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v2/images/{}", id))
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/i/{}", id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&thumb_uri)
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            store
+                .query_images(&ImageListQuery::default())
+                .unwrap()
+                .total,
+            0
+        );
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn v2_upload_rejects_bad_content_type_body_and_size() {
+        let (store, base) = temp_media_store();
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            test_auth_state(),
+            store,
+        );
+        for (content_type, body, expected, label) in [
+            (
+                None,
+                sample_png(2, 2),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "missing content type",
+            ),
+            (
+                Some("application/json"),
+                sample_png(2, 2),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "json content type",
+            ),
+            (
+                Some("image/png"),
+                b"not-an-image".to_vec(),
+                StatusCode::BAD_REQUEST,
+                "invalid png bytes",
+            ),
+            (
+                Some("image/jpeg"),
+                sample_png(2, 2),
+                StatusCode::BAD_REQUEST,
+                "mismatched mime",
+            ),
+            (
+                Some("image/png"),
+                Vec::new(),
+                StatusCode::BAD_REQUEST,
+                "empty body",
+            ),
+            (
+                Some("image/png"),
+                vec![0u8; MAX_IMAGE_BYTES + 1],
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "oversized body",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(v2_upload_request(content_type, body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{label}");
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "private, no-store",
+                "{label}"
+            );
+        }
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_migration_backfills_legacy_media_ids_and_mime() {
+        let base = std::env::temp_dir().join(format!("img-migrate-test-{}", Uuid::new_v4()));
+        let uploads = base.join("uploads");
+        let date_dir = uploads.join("2026/10/18");
+        fs::create_dir_all(&date_dir).await.unwrap();
+        let uuid_name = "294c2ed1-b93e-45af-a5a1-970777114f5a.png";
+        let png = sample_png(12, 7);
+        fs::write(date_dir.join(uuid_name), &png).await.unwrap();
+        let legacy_png = date_dir.join("legacy.png");
+        fs::write(&legacy_png, &png).await.unwrap();
+        let db_path = base.join("images.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE images (
+                    path TEXT PRIMARY KEY,
+                    size INTEGER NOT NULL,
+                    modified INTEGER NOT NULL,
+                    format TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            for (path, modified) in [
+                (format!("2026/10/18/{}", uuid_name), 100_i64),
+                ("2026/10/18/legacy.png".to_string(), 200_i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO images(path, size, modified, format) VALUES (?1, ?2, ?3, 'png')",
+                    params![path, png.len() as i64, modified],
+                )
+                .unwrap();
+            }
+        }
+        let store =
+            MediaStore::open(uploads, db_path, base.join("thumbnails"), base.join("webp")).unwrap();
+        let record = store
+            .lookup_by_id("294c2ed1b93e45afa5a1970777114f5a")
+            .unwrap()
+            .expect("backfilled legacy uuid id");
+        assert_eq!(record.path, format!("2026/10/18/{}", uuid_name));
+        assert_eq!(record.mime, "image/png");
+        assert_eq!((record.width, record.height), (12, 7));
+        assert_eq!(record.size, png.len() as u64);
+
+        let v2 = store.query_images_v2(&ImageListQuery::default()).unwrap();
+        assert_eq!(v2.total, 2);
+        assert_eq!(v2.items.len(), 2);
+        for item in &v2.items {
+            assert!(is_valid_media_id(&item.id));
+            assert_eq!(item.url, format!("/i/{}", item.id));
+            assert_eq!(item.content_type, "image/png");
+            assert_eq!(item.width, 12);
+            assert_eq!(item.height, 7);
+        }
+        let legacy_id = v2
+            .items
+            .iter()
+            .find(|item| item.path == "2026/10/18/legacy.png")
+            .unwrap()
+            .id
+            .clone();
+        assert!(store.lookup_by_id(&legacy_id).unwrap().is_some());
+        let old = store.query_images(&ImageListQuery::default()).unwrap();
+        assert_eq!(old.total, 2);
+        assert!(old
+            .items
+            .iter()
+            .any(|item| item.id == "294c2ed1b93e45afa5a1970777114f5a"
+                && item.url == "/i/294c2ed1b93e45afa5a1970777114f5a"));
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_upload_exposes_id_mapping_and_old_access_is_original_only() {
+        let (store, base) = temp_media_store();
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            test_auth_state(),
+            store.clone(),
+        );
+        let png = sample_png(4, 3);
+        let body = serde_json::json!({
+            "base64_img": format!("data:image/png;base64,{}", base64::encode(&png))
+        })
+        .to_string();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upload")
+                    .header("content-type", "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let uri = json["uri"].as_str().unwrap().to_string();
+        let relative = uri.trim_start_matches("/uploads/").to_string();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = json["items"][0]["id"].as_str().unwrap().to_string();
+        assert!(is_valid_media_id(&id));
+        assert_eq!(json["items"][0]["url"], format!("/i/{}", id));
+        assert_eq!(json["items"][0]["uri"], uri);
+        let stem = std::path::Path::new(&relative)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap();
+        assert_eq!(Uuid::parse_str(stem).unwrap().to_simple().to_string(), id);
+
+        // 旧路径只返回原图，不协商 WebP
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&uri)
+                    .header(header::ACCEPT, "image/webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert!(response.headers().get("vary").is_none());
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], png.as_slice());
+
+        // 同一旧上传文件可通过新 /i/{id} 访问并协商 WebP
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/i/{}", id))
+                    .header(header::ACCEPT, "image/webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/webp"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[0..4], b"RIFF");
         let _ = fs::remove_dir_all(&base).await;
     }
 }
