@@ -1,0 +1,866 @@
+use crate::auth::*;
+use crate::http::*;
+use crate::media::*;
+use crate::public_images::*;
+use crate::uploads::*;
+use axum::{
+    extract::{Extension, Path, Query, RawQuery},
+    http::{header, HeaderValue},
+    routing::{delete, get, post},
+    Router,
+};
+use hyper::{Body, Response, StatusCode};
+use serde::Deserialize;
+use tokio::fs;
+use tower::util::MapResponseLayer;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ThumbnailQuery {
+    pub(crate) path: String,
+}
+
+pub(crate) async fn thumbnail_image_impl(store: &MediaStore, raw_path: &str) -> Response<Body> {
+    let relative_path = match sanitize_upload_path(raw_path) {
+        Some(path) => path,
+        None => return not_found(),
+    };
+    if !is_supported_image_path(&relative_path) {
+        return not_found();
+    }
+    if let Err(status) = resolve_existing_upload_file(&store.uploads_root, &relative_path).await {
+        return empty_response(status);
+    }
+    match store.cached_thumbnail(relative_path).await {
+        Ok(cache_path) => match fs::read(&cache_path).await {
+            Ok(bytes) => {
+                let mut response = Response::new(Body::from(bytes));
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+                response.headers_mut().insert(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+                response
+            }
+            Err(_) => empty_response(StatusCode::INTERNAL_SERVER_ERROR),
+        },
+        Err(status) => empty_response(status),
+    }
+}
+
+pub(crate) async fn thumbnail_image(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Query(query): Query<ThumbnailQuery>,
+) -> Response<Body> {
+    thumbnail_image_impl(&store, &query.path).await
+}
+
+pub(crate) async fn legacy_thumbnail_redirect(RawQuery(query): RawQuery) -> Response<Body> {
+    let location = match query {
+        Some(query) if !query.is_empty() => format!("/api/thumbnail?{}", query),
+        _ => "/api/thumbnail".to_string(),
+    };
+    let mut response = empty_response(StatusCode::TEMPORARY_REDIRECT);
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    response
+}
+
+pub(crate) fn api_router() -> Router {
+    Router::new()
+        .route("/images", get(list_images))
+        .route("/images/*path", delete(delete_image))
+        .route("/upload", post(upload))
+        .route("/thumbnail", get(thumbnail_image))
+        .route("/v2/images", get(list_images_v2).post(upload_v2))
+        .route("/v2/images/:id", delete(delete_image_v2))
+        .route("/v2/images/:id/thumbnail", get(thumbnail_image_v2))
+        .route(
+            "/session",
+            get(session_info).post(session_login).delete(session_logout),
+        )
+        .route("/session/password", post(session_change_password))
+        .layer(MapResponseLayer::new(force_api_no_store))
+}
+
+#[cfg(test)]
+pub(crate) async fn list_images_in(root: &std::path::Path) -> Result<Vec<ImageItem>, StatusCode> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut items = Vec::new();
+
+    while let Some(dir) = stack.pop() {
+        let mut entries = match fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            let file_type = entry
+                .file_type()
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !file_type.is_file() || !is_supported_image_path(&path) {
+                continue;
+            }
+
+            let metadata = entry
+                .metadata()
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let mut parts = Vec::new();
+            let mut valid = true;
+            for component in relative.components() {
+                match component {
+                    std::path::Component::Normal(part) => match part.to_str() {
+                        Some(part) => parts.push(part.to_string()),
+                        None => {
+                            valid = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid || parts.is_empty() {
+                continue;
+            }
+            let relative_path = parts.join("/");
+            if sanitize_upload_path(&relative_path).is_none() {
+                continue;
+            }
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            items.push(ImageItem::new(
+                legacy_id_for_path(&relative_path),
+                relative_path,
+                metadata.len(),
+                modified,
+            ));
+        }
+    }
+
+    items.sort_by(|left, right| {
+        right
+            .modified
+            .cmp(&left.modified)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    Ok(items)
+}
+
+pub(crate) async fn list_images(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Query(query): Query<ImageListQuery>,
+) -> Response<Body> {
+    match store.query_images(&query) {
+        Ok(response) => json_response(StatusCode::OK, &response, None),
+        Err(error) => {
+            eprintln!("failed to list images: {}", error);
+            empty_response(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+pub(crate) async fn delete_image_in(root: &std::path::Path, path: &str) -> Result<(), StatusCode> {
+    let relative = sanitize_upload_path(path).ok_or(StatusCode::NOT_FOUND)?;
+    if !is_supported_image_path(&relative) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let full_path = resolve_existing_upload_file(root, &relative).await?;
+    match fs::remove_file(&full_path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+    let mut parent = full_path.parent();
+    while let Some(dir) = parent {
+        if dir == root {
+            break;
+        }
+        if fs::remove_dir(dir).await.is_err() {
+            break;
+        }
+        parent = dir.parent();
+    }
+    Ok(())
+}
+
+pub(crate) async fn delete_image(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Path(path): Path<String>,
+) -> Response<Body> {
+    let relative_input = strip_wildcard_prefix(&path).to_string();
+    if let Err(status) = delete_image_in(&store.uploads_root, &relative_input).await {
+        return empty_response(status);
+    }
+    if let Some(relative) = sanitize_upload_path(&relative_input) {
+        let store_for_cleanup = store.clone();
+        let relative_string = relative.to_string_lossy().into_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            store_for_cleanup.remove_relative(&relative_string);
+        })
+        .await;
+    }
+    empty_response(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn list_images_v2(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Query(query): Query<ImageListQuery>,
+) -> Response<Body> {
+    match store.query_images_v2(&query) {
+        Ok(response) => json_response(StatusCode::OK, &response, None),
+        Err(error) => {
+            eprintln!("failed to list v2 images: {}", error);
+            empty_response(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+pub(crate) async fn delete_image_v2(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Path(id): Path<String>,
+) -> Response<Body> {
+    let record = match store.lookup_by_id(&id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return empty_response(StatusCode::NOT_FOUND),
+        Err(error) => {
+            eprintln!("failed to lookup image {}: {}", id, error);
+            return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    if let Err(status) = delete_image_in(&store.uploads_root, &record.path).await {
+        return empty_response(status);
+    }
+    let store_for_cleanup = store.clone();
+    let path_for_cleanup = record.path.clone();
+    let _ =
+        tokio::task::spawn_blocking(move || store_for_cleanup.remove_relative(&path_for_cleanup))
+            .await;
+    empty_response(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn thumbnail_image_v2(
+    Extension(store): Extension<MediaStore>,
+    _auth: ApiAuth,
+    Path(id): Path<String>,
+) -> Response<Body> {
+    let record = match store.lookup_by_id(&id) {
+        Ok(Some(record)) => record,
+        Ok(None) => return empty_response(StatusCode::NOT_FOUND),
+        Err(error) => {
+            eprintln!("failed to lookup image {}: {}", id, error);
+            return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    thumbnail_image_impl(&store, &record.path).await
+}
+
+#[cfg(test)]
+mod tests {
+    #[allow(unused_imports)]
+    use crate::test_support::*;
+
+    #[tokio::test]
+    async fn list_images_requires_auth() {
+        let canary = format!("canary-{}.png", Uuid::new_v4());
+        fs::create_dir_all("uploads").await.unwrap();
+        let canary_path = std::path::Path::new("uploads").join(&canary);
+        fs::write(&canary_path, b"x").await.unwrap();
+
+        for auth in [None, Some("Bearer wrong"), Some("Basic secret")] {
+            let mut builder = Request::builder().method("GET").uri("/api/images");
+            if let Some(value) = auth {
+                builder = builder.header(header::AUTHORIZATION, value);
+            }
+            let response = app_with_token("secret")
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+                "Bearer"
+            );
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains(&canary));
+        }
+
+        assert!(canary_path.exists());
+        let _ = fs::remove_file(&canary_path).await;
+    }
+
+    #[tokio::test]
+    async fn list_images_returns_supported_images_sorted_and_ignores_others() {
+        let dir = std::env::temp_dir().join(format!("img-server-list-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("2026/12/18")).await.unwrap();
+        let old = dir.join("2026/12/18/old.png");
+        let new = dir.join("2026/12/18/new.jpg");
+        let ignored = dir.join("2026/12/18/note.txt");
+        fs::write(&old, b"a").await.unwrap();
+        fs::write(&new, b"bb").await.unwrap();
+        fs::write(&ignored, b"ignored").await.unwrap();
+
+        use std::time::{Duration, SystemTime};
+        for (path, secs) in [(&old, 1000), (&new, 2000)] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        }
+
+        let items = list_images_in(&dir).await.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(),
+            vec!["2026/12/18/new.jpg", "2026/12/18/old.png"]
+        );
+        assert_eq!(items[0].uri, "/uploads/2026/12/18/new.jpg");
+        assert_eq!(items[0].modified, 2000);
+        assert_eq!(items[1].size, 1);
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_images_in_ignores_symlinks() {
+        let dir = std::env::temp_dir().join(format!("img-server-list-link-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let outside = dir.with_extension("outside.png");
+        fs::write(&outside, b"x").await.unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link.png")).unwrap();
+
+        assert!(list_images_in(&dir).await.unwrap().is_empty());
+        let _ = fs::remove_file(&outside).await;
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn list_images_in_missing_root_returns_empty() {
+        let missing = std::env::temp_dir().join(format!("img-server-missing-{}", Uuid::new_v4()));
+        assert!(list_images_in(&missing).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_image_requires_auth() {
+        let canary = format!("canary-{}.png", Uuid::new_v4());
+        fs::create_dir_all("uploads").await.unwrap();
+        let canary_path = std::path::Path::new("uploads").join(&canary);
+        fs::write(&canary_path, b"x").await.unwrap();
+
+        for auth in [None, Some("Bearer wrong"), Some("Basic secret")] {
+            let mut builder = Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/images/{}", canary));
+            if let Some(value) = auth {
+                builder = builder.header(header::AUTHORIZATION, value);
+            }
+            let response = app_with_token("secret")
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+                "Bearer"
+            );
+        }
+
+        assert!(canary_path.exists());
+        let _ = fs::remove_file(&canary_path).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_image_in_rejects_symlinks_without_touching_target() {
+        let dir = std::env::temp_dir().join(format!("img-server-del-link-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let outside = dir.with_extension("outside.png");
+        fs::write(&outside, b"keep").await.unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link.png")).unwrap();
+
+        assert_eq!(
+            delete_image_in(&dir, "link.png").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(outside.exists());
+        assert!(dir.join("link.png").exists());
+        let _ = fs::remove_file(&outside).await;
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_image_in_rejects_symlinked_parent_directory() {
+        let dir = std::env::temp_dir().join(format!("img-server-del-parent-{}", Uuid::new_v4()));
+        let outside = dir.with_extension("outside-dir");
+        fs::create_dir_all(outside.join("nested")).await.unwrap();
+        fs::write(outside.join("a.png"), b"keep").await.unwrap();
+        fs::write(outside.join("nested/b.png"), b"keep")
+            .await
+            .unwrap();
+        fs::create_dir_all(&dir).await.unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("evil")).unwrap();
+
+        assert_eq!(
+            delete_image_in(&dir, "evil/a.png").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            delete_image_in(&dir, "evil/nested/b.png")
+                .await
+                .unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(outside.join("a.png").exists());
+        assert!(outside.join("nested/b.png").exists());
+        assert!(dir.join("evil").exists());
+        let _ = fs::remove_dir_all(&dir).await;
+        let _ = fs::remove_dir_all(&outside).await;
+    }
+
+    #[tokio::test]
+    async fn delete_image_in_rejects_absolute_path_even_if_target_exists() {
+        let dir = std::env::temp_dir().join(format!("img-server-del-abs-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("etc")).await.unwrap();
+        let target = dir.join("etc/passwd.png");
+        fs::write(&target, b"keep").await.unwrap();
+
+        assert_eq!(
+            delete_image_in(&dir, "/etc/passwd.png").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(target.exists());
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn delete_image_in_removes_file_and_prunes_empty_dirs() {
+        let dir = std::env::temp_dir().join(format!("img-server-del-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("2026/12/18")).await.unwrap();
+        let file = dir.join("2026/12/18/a.png");
+        fs::write(&file, b"x").await.unwrap();
+
+        delete_image_in(&dir, "2026/12/18/a.png").await.unwrap();
+        assert!(!file.exists());
+        assert!(!dir.join("2026/12/18").exists());
+        assert!(dir.exists());
+        assert_eq!(
+            delete_image_in(&dir, "2026/12/18/a.png").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn delete_image_in_rejects_traversal_and_directories() {
+        let dir = std::env::temp_dir().join(format!("img-server-del-guard-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("sub")).await.unwrap();
+        let outside = dir.with_extension("outside");
+        fs::write(&outside, b"keep").await.unwrap();
+        assert_eq!(
+            delete_image_in(&dir, "../outside.png").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            delete_image_in(&dir, "sub").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            delete_image_in(&dir, "/etc/passwd").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            delete_image_in(&dir, "").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            delete_image_in(&dir, "a\0.png").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        fs::write(dir.join("note.txt"), b"keep").await.unwrap();
+        assert_eq!(
+            delete_image_in(&dir, "note.txt").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(dir.join("note.txt").exists());
+        fs::create_dir_all(dir.join("fake.png")).await.unwrap();
+        assert_eq!(
+            delete_image_in(&dir, "fake.png").await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(dir.join("fake.png").is_dir());
+        assert!(outside.exists());
+        let _ = fs::remove_dir_all(&dir).await;
+        let _ = fs::remove_file(&outside).await;
+    }
+
+    #[tokio::test]
+    async fn delete_route_handles_valid_request_and_encoded_traversal() {
+        let dir_name = format!("test-{}", Uuid::new_v4());
+        fs::create_dir_all(std::path::Path::new("uploads").join(&dir_name))
+            .await
+            .unwrap();
+        let rel = format!("{}/a.png", dir_name);
+        fs::write(std::path::Path::new("uploads").join(&rel), b"x")
+            .await
+            .unwrap();
+
+        let request = Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/images/{}", rel))
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let request = Request::builder()
+            .method("DELETE")
+            .uri("/api/images/%2e%2e/Cargo.toml")
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .body(Body::empty())
+            .unwrap();
+        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(std::path::Path::new("Cargo.toml").exists());
+        let _ = fs::remove_dir_all(std::path::Path::new("uploads").join(&dir_name)).await;
+    }
+
+    #[tokio::test]
+    async fn http_images_pagination_and_search_use_sqlite() {
+        let (store, base) = temp_media_store();
+        let dir = store.uploads_root.join("2026/12/18");
+        fs::create_dir_all(&dir).await.unwrap();
+        for index in 0..3 {
+            let relative = format!("2026/12/18/file-{}.png", index);
+            let path = store.uploads_root.join(&relative);
+            fs::write(&path, sample_png(2, 2)).await.unwrap();
+            store.index_relative(&relative).unwrap();
+        }
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            test_auth_state(),
+            store,
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images?page=1&page_size=2&q=file-1")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["total"], 1);
+        assert_eq!(json["page_size"], 2);
+        assert_eq!(json["items"][0]["path"], "2026/12/18/file-1.png");
+        assert!(json["items"][0]["thumbnail_uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("/api/thumbnail?path="));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["items"].as_array().unwrap().len(), 3);
+        assert_eq!(json["total"], 3);
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn v2_upload_list_access_thumbnail_and_delete() {
+        let (store, base) = temp_media_store();
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            test_auth_state(),
+            store.clone(),
+        );
+        let png = sample_png(900, 600);
+        let response = app
+            .clone()
+            .oneshot(v2_upload_request(Some("image/png"), png.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = json["id"].as_str().unwrap().to_string();
+        assert!(is_valid_media_id(&id));
+        assert_eq!(json["url"], format!("/i/{}", id));
+        assert_eq!(
+            json["thumbnail_url"],
+            format!("/api/v2/images/{}/thumbnail", id)
+        );
+        assert_eq!(json["content_type"], "image/png");
+        assert_eq!(json["size"], png.len() as u64);
+        assert_eq!(json["width"], 900);
+        assert_eq!(json["height"], 600);
+        let path = json["path"].as_str().unwrap().to_string();
+        assert!(path.ends_with(&format!("{}.png", id)));
+        assert_eq!(json["legacy_uri"], format!("/uploads/{}", path));
+
+        // 无后缀 302 到 .png；带后缀缓存目标
+        let response = get_with_accept(&app, &format!("/i/{}", id), None).await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            format!("/i/{}.png", id).as_str()
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert!(response.headers().get("vary").is_none());
+
+        let response = get_with_accept(&app, &format!("/i/{}.png", id), Some("image/webp")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        assert!(response.headers().get("vary").is_none());
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(&body[..], png.as_slice());
+
+        let response = get_with_accept(&app, &format!("/i/{}", id), Some("image/webp")).await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            format!("/i/{}.webp", id).as_str()
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        let response = get_with_accept(&app, &format!("/i/{}.webp", id), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/webp"
+        );
+        assert!(response.headers().get("vary").is_none());
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert!(body.len() >= 12);
+        assert_eq!(&body[0..4], b"RIFF");
+        assert_eq!(&body[8..12], b"WEBP");
+
+        // v2 列表鉴权与元数据
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/images")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/images?page=1&page_size=24")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["total"], 1);
+        assert_eq!(json["page"], 1);
+        assert_eq!(json["page_size"], 24);
+        assert_eq!(json["total_pages"], 1);
+        assert_eq!(json["items"][0]["id"], id);
+        assert_eq!(json["items"][0]["url"], format!("/i/{}", id));
+        assert_eq!(
+            json["items"][0]["thumbnail_url"],
+            format!("/api/v2/images/{}/thumbnail", id)
+        );
+        assert_eq!(json["items"][0]["content_type"], "image/png");
+        assert_eq!(json["items"][0]["width"], 900);
+        assert_eq!(json["items"][0]["height"], 600);
+        assert_eq!(json["items"][0]["path"], path);
+
+        for query in [
+            format!("/api/v2/images?q={}", id),
+            format!("/api/v2/images?q={}", encode_query_value(&path)),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(query)
+                        .header(header::AUTHORIZATION, "Bearer secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["total"], 1);
+        }
+
+        // v2 缩略图
+        let thumb_uri = format!("/api/v2/images/{}/thumbnail", id);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&thumb_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&thumb_uri)
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/jpeg"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+
+        // v2 删除清理记录与原图
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v2/images/{}", id))
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/i/{}", id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&thumb_uri)
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            store
+                .query_images(&ImageListQuery::default())
+                .unwrap()
+                .total,
+            0
+        );
+        let _ = fs::remove_dir_all(&base).await;
+    }
+}

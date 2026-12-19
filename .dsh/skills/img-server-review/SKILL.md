@@ -33,7 +33,7 @@ description: Review checklist for rust-img-server changes — auth boundary, pat
 ## 5. 测试
 
 - 鉴权相关测试不得触碰文件系统；路由级用 `tower::ServiceExt::oneshot`。
-- 测试放在 `src/main.rs` 的 `#[cfg(test)] mod tests`，入口 `cargo test --bin img-server`。
+- 测试放在对应模块的 `#[cfg(test)] mod tests`（共享夹具在 `src/test_support.rs`），入口 `cargo test --bin img-server`。
 - 修 bug 时先补失败用例；改了 401 行为要覆盖 `WWW-Authenticate`；健康检查、token 文件加载等功能保持测试覆盖。
 
 ## 6. 部署一致性
@@ -46,7 +46,7 @@ description: Review checklist for rust-img-server changes — auth boundary, pat
 
 ## 7. 约定
 
-- 保持单文件结构，除非明确要拆模块。
+- 保持现有模块边界（`http`/`auth`/`media`/`uploads`/`public_images`/`api`），新增功能放在对应模块，避免重新堆回 `main.rs`。
 - 提交信息沿用 Conventional Commits（`feat:` / `fix:` / `docs:` / `ci:` / `chore:`，中文描述）。
 - 非平凡改动先写 `docs/superpowers/specs/` 设计，再写 `docs/superpowers/plans/` 计划，按 TDD 步骤执行。
 - 未经用户/维护者明确发布指令，不得创建/推送 `vX.Y.Z` tag 或 GitHub Release。

@@ -2,7 +2,7 @@
 
 ## 概览
 
-`rust-img-server` 是一个单进程、单文件的 Rust/axum 0.3 图片服务：
+`rust-img-server` 是一个单进程、模块化的 Rust/axum 0.3 图片服务：
 
 - `POST /api/v2/images`：校验 `UPLOAD_TOKEN`/会话后接收原始二进制图片（`Content-Type` + body ≤ 7 MiB），校验格式/宽高并写入 `uploads/YYYY/MM/DD/<id>.<ext>`，同步写入 SQLite 索引，返回 `201` 与 `id`/`url: /i/{id}` 等元数据。
 - `GET /i/{id}`：公开无扩展名统一入口；按源图 MIME 与 `Accept` 返回 `302` 到带后缀 URL（`Cache-Control: no-store`、无 `Vary`）。带后缀 `GET /i/{id}.{ext}` 返回原图或懒生成缓存 WebP，公开长缓存且无 `Vary`，便于 CDN 按 URL 缓存（WebP 通过 `302 → /i/{id}.webp` 走 CDN）。
@@ -13,7 +13,7 @@
 - `GET /api/images`、`DELETE /api/images/*path`：旧版受保护列表/删除接口（迁移期保留，列表新增 `id`/`url` 映射，数据来自 SQLite 索引）。
 - `GET /api/session`、`POST /api/session`、`POST /api/session/password`、`DELETE /api/session`：账号密码登录、强制改密/主动改密、查询会话与登出。
 
-全部业务代码和单元测试位于 `src/main.rs`。
+源码按职责拆分在 `src/`：`main.rs`（启动、配置与路由组装）、`http.rs`（响应辅助、静态资源与缓存层）、`auth.rs`（账号、密码、会话、CSRF、Bearer 提取器）、`media.rs`（SQLite 索引、`MediaStore`、缩略图/WebP 缓存）、`uploads.rs`（上传限制与处理）、`public_images.rs`（`/i/*` 与旧 `/uploads/*` 输出）、`api.rs`（管理 API 与路由）；单元测试位于各模块 `#[cfg(test)] mod tests`，共享测试夹具在 `test_support.rs`。
 
 ## 架构
 

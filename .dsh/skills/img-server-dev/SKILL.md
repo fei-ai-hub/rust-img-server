@@ -1,6 +1,6 @@
 ---
 name: img-server-dev
-description: Build, run, test, and smoke-test rust-img-server — a single-file Rust/axum 0.3 image server. Use when changing src/main.rs, running cargo commands, or verifying /api/* and /uploads behaviour.
+description: Build, run, test, and smoke-test rust-img-server — a modular Rust/axum 0.3 image server. Use when changing src/ modules, running cargo commands, or verifying /api/* and /uploads behaviour.
 ---
 
 # rust-img-server 开发
@@ -8,7 +8,7 @@ description: Build, run, test, and smoke-test rust-img-server — a single-file 
 ## 工程形态
 
 - 仓库：`fei-ai-hub/rust-img-server`，默认分支 `main`。
-- 单 binary：`src/main.rs` 一个文件，Rust 2021，测试写在文件内 `#[cfg(test)] mod tests`。
+- 单 binary：入口 `src/main.rs` 只保留启动与路由组装；业务拆分在 `http.rs`、`auth.rs`、`media.rs`、`uploads.rs`、`public_images.rs`、`api.rs`，测试在各模块 `#[cfg(test)] mod tests`，共享夹具在 `test_support.rs`。Rust 2021。
 - 依赖刻意偏旧：`axum 0.3`、`hyper 0.14`、`base64 0.13`、`uuid 0.8`、`tokio 1`。
 - 工具链由 `rust-toolchain.toml` 固定（当前 1.99.0），CI 用 rustup 按它安装。
 - 启动要求 `UPLOAD_TOKEN` 或 `UPLOAD_TOKEN_FILE`（文件优先），缺失/空白/非可打印 ASCII 直接 stderr 报错并 `exit(1)`。

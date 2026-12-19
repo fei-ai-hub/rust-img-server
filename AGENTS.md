@@ -11,7 +11,7 @@
 ## 项目概览
 
 - 仓库：`fei-ai-hub/rust-img-server`，默认分支 `main`。
-- 单文件 Rust 服务：`src/main.rs`（Rust 2021，axum 0.3）。测试写在文件内 `#[cfg(test)] mod tests`。
+- Rust 服务：模块化源码位于 `src/`（Rust 2021，axum 0.3）：`main.rs` 启动/路由组装，`http.rs` 响应与静态资源，`auth.rs` 账号/会话/鉴权，`media.rs` SQLite 与缓存，`uploads.rs` 上传，`public_images.rs` `/i/*` 与 `/uploads/*`，`api.rs` 管理 API；测试位于各模块 `#[cfg(test)] mod tests`，共享夹具在 `test_support.rs`。
 - 版本：`v1.8.0`。版本号来源为 `Cargo.toml`，发布前必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md` 保持一致并用 `scripts/check_release_version.py` 校验。
 - 文档：`README.md`、`docs/design.md`、`docs/api.md`、`docs/operations.md`、`docs/cdn.md`、`RELEASING.md`。
 - Web 管理界面：`web/index.html`、`web/app.css`、`web/app.js` 通过 `include_str!` 内嵌到二进制，浏览器访问 `/` 使用账号密码登录（默认 `admin`，初始密码为空，首次登录强制改密，8–128 字符）后可分页/搜索浏览图片、复制链接、上传和删除图片。账号状态保存在 `data/auth.json`（由 `RUST_IMG_SERVER_AUTH_FILE` 覆盖，不能放到公开的 `uploads/`）。
@@ -35,7 +35,7 @@ cargo test --bin img-server
 
 - 本地运行必须在仓库根目录，`uploads/` 相对当前目录生成；启动必须提供 `UPLOAD_TOKEN` 或 `UPLOAD_TOKEN_FILE`。
 - 修复 bug 时先补能复现问题的测试。
-- 测试辅助 `MediaStore`/临时目录不得写入仓库 `uploads/`、`data/`；新增转换/索引/格式输出用例放在 `src/main.rs` 的 `#[cfg(test)] mod tests`，E2E 覆盖分页搜索、缩略图认证/缓存、无后缀重定向、带后缀缓存与删除清理。
+- 测试辅助 `MediaStore`/临时目录不得写入仓库 `uploads/`、`data/`；新增用例放在对应模块的 `#[cfg(test)] mod tests`（共享辅助放 `src/test_support.rs`），E2E 覆盖分页搜索、缩略图认证/缓存、无后缀重定向、带后缀缓存与删除清理。
 - 不提交 `.env`、`uploads/`、`data/`、`target/` 或测试产物。
 
 ## 安全约定
