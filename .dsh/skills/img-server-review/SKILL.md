@@ -11,7 +11,7 @@ description: Review checklist for rust-img-server changes — auth boundary, pat
 
 - `POST /api/v2/images`、`GET /api/v2/images*`、`DELETE /api/v2/images/{id}` 以及旧 `POST /api/upload`（及 `/upload` 别名）是否仍由 `ApiAuth` 保护？新增写接口是否也挂在 `/api/*` 并鉴权？
 - token 比较是否保持常量时间；日志、错误响应、返回体里不得出现 token。
-- `GET /i/{id}`、`GET /uploads/*path`、`/healthz`、`/readyz` 设计上公开，不要误加鉴权；但也别把敏感文件放进 `uploads/`。所有 `/api/*` 响应必须带 `Cache-Control: private, no-store`，`/healthz`/`/readyz` 带 `no-store`；CDN 必须绕过 `/api/*`（见 `docs/cdn.md`）。`/i/{id}` 必须保留 `Vary: Accept`，旧 `/uploads/*path` 迁移期固定原图且无 `Vary`。
+- `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/healthz`、`/readyz` 设计上公开，不要误加鉴权；但也别把敏感文件放进 `uploads/`。所有 `/api/*` 响应必须带 `Cache-Control: private, no-store`，`/healthz`/`/readyz` 带 `no-store`；CDN 必须绕过 `/api/*`（见 `docs/cdn.md`）。`/i/{id}` 返回 `302 + no-store`（无 `Vary`），`/i/{id}.{ext}` 返回 `200 + immutable`（无 `Vary`），旧 `/uploads/*path` 迁移期固定原图且无 `Vary`。
 - `UPLOAD_TOKEN` / `UPLOAD_TOKEN_FILE` 仍是启动 fail-fast 吗？空白 token 应拒绝。
 
 ## 2. 路径与文件

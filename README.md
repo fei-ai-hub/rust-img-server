@@ -4,7 +4,7 @@
 
 当前版本：`v1.7.0`。
 
-一个单文件 Rust/axum 图片上传与读取服务：新上传接口 `POST /api/v2/images` 校验 token/会话后接收原始二进制图片并落盘，公开访问地址 `GET /i/{id}` 不带扩展名并按 `Accept` 返回原图或 WebP；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
+一个单文件 Rust/axum 图片上传与读取服务：新上传接口 `POST /api/v2/images` 校验 token/会话后接收原始二进制图片并落盘；公开统一入口 `GET /i/{id}` 不带扩展名，按源图格式与 `Accept` 返回 `302` 重定向到可被 CDN 缓存的带后缀 URL（`/i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif`）；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
 
 - 接口参考：[docs/api.md](docs/api.md)
 - CDN 与接口缓存分类：[docs/cdn.md](docs/cdn.md)
@@ -30,18 +30,19 @@
 | `RUST_IMG_SERVER_MEM_LIMIT` | Compose 内存限制 | `1g` |
 | `RUST_IMG_SERVER_CPUS` | Compose CPU 限制 | `2.0` |
 
-新管理 API `POST /api/v2/images`、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 同时支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）。旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结；`POST /upload` 为旧兼容别名，`GET /thumbnail?path=...` 以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /i/{id}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
+新管理 API `POST /api/v2/images`、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 同时支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）。旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结；`POST /upload` 为旧兼容别名，`GET /thumbnail?path=...` 以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
 
 ### CDN 缓存分类
 
 - **使用 CDN 时必须关闭源站 Nginx/OpenResty 反向代理缓存（`proxy_cache off`）**，只保留 CDN 一层缓存；Nginx 仅做转发，不额外注入/覆盖 `Cache-Control`。
 - 所有动态/受保护管理 API 统一在 **`/api/*`** 下，源站响应强制 `Cache-Control: private, no-store`；使用 CDN 时必须对 `/api/*` 配置**不缓存/绕过缓存**。
-- 新公开图片 `GET /i/{id}`（无扩展名）可被 CDN 长缓存（`public, max-age=31536000, immutable`），响应带 `Vary: Accept`，CDN 缓存键必须区分 WebP/原图（或关闭该路径缓存）。
+- 新公开入口 `GET /i/{id}`（无扩展名）返回 `302` + `Cache-Control: no-store`，不缓存；带后缀的 `/i/{id}.{ext}` 返回 `200` + `public, max-age=31536000, immutable`，无 `Vary`，CDN 按 URL 直接长缓存。**EdgeOne 等 CDN 无需配置规则**，默认缓存策略即可让无后缀重定向不缓存、带后缀图片走 CDN（含 WebP）。
+- 升级后若旧版 `/i/{id}` 缓存过 `200` 响应，需清理一次 CDN `/i/*` 缓存，避免 `immutable` 旧响应继续命中。
 - 旧 `GET /uploads/*path` 迁移期保留并固定返回原图字节（不协商 WebP、无 `Vary`），迁移完成后移除。
 - `/healthz`、`/readyz` 响应 `no-store`；`/` 与 `/assets/*` 源站为 `no-cache`，其中静态资源使用 `?v=<version>` 版本化查询参数。
 - 完整分类表、EdgeOne 推荐规则与自检命令见 [docs/cdn.md](docs/cdn.md)。
 
-新公开访问 `GET /i/{id}` 不带扩展名：源图为 png/jpg/jpeg 且请求头显式包含 `Accept: image/webp`（q>0）时懒生成并缓存 WebP 返回，响应带 `Vary: Accept`（转换失败回退原图）；GIF 动图、已是 WebP 的文件以及 `*/*`、`image/webp;q=0` 等请求返回原文件字节与存储的 MIME。旧 `GET /uploads/*path` 迁移期保留但降级为只返回原图字节（不做 WebP 协商、无 `Vary`）。
+新公开访问 `GET /i/{id}` 不带扩展名：服务端按源图格式与 `Accept` 返回 `302` 到带后缀 URL，无 `Vary`、`Cache-Control: no-store`。PNG/JPEG 源图在客户端显式接受 `image/webp`（q>0）时跳 `/i/{id}.webp`，否则跳 `/i/{id}.png` 或 `.jpg`；已有 WebP 跳 `.webp`；GIF 跳 `.gif`。带后缀 URL 严格返回对应格式：`.webp` 懒生成并缓存 WebP（质量 80、保留透明，转换失败回退原图与原 MIME），已有 WebP 原样返回，GIF `.webp` 返回 `406`，`.png`/`.jpg`/`.jpeg`/`.gif` 仅源格式匹配时返回原图（不匹配 `404`），成功响应无 `Vary`、公开长缓存。旧 `GET /uploads/*path` 迁移期保留但降级为只返回原图字节（无 `Vary`）。
 
 > 上传接口只限制请求大小和并发；per-IP 速率限制、磁盘配额和请求总超时建议放在 TLS 反向代理层配置。公网部署不要把 3000 端口直接暴露到公网。
 
@@ -61,7 +62,7 @@
 - 默认账号 `admin`，**初始密码为空**；首次登录后必须设置新密码（8–128 个字符），设置前不能访问图片管理功能
 - 密码使用 Argon2id 哈希并保存在持久化状态文件 `data/auth.json`（容器内 `/opt/work/data/auth.json`，需挂载状态目录）
 - 登录后使用 `HttpOnly` + `SameSite=Strict` 会话 Cookie，非 GET 请求自动附带 CSRF token；可在顶栏修改密码或退出登录
-- 通过 v2 接口分页/搜索浏览图片（每页 24 张，可切换 48/96）与路径搜索防抖；卡片懒加载服务端缩略图（失败回退 `/i/{id}`），新窗口打开原图
+- 通过 v2 接口分页/搜索浏览图片（每页 24 张，可切换 48/96）与路径搜索防抖；卡片懒加载服务端缩略图（失败回退 `/i/{id}`），新窗口打开图片统一地址（自动重定向到带后缀 CDN 缓存 URL）
 - 复制图片的无扩展名绝对访问 URL（`/i/{id}`）
 - 拖拽或选择多张图片依次二进制上传（PNG / WebP / JPG / GIF，单张 ≤ 7 MiB）
 - 删除图片（带确认提示）；Cookie 会话收到 `401` 回到登录页，收到 `403 password_change_required` 进入强制改密页
@@ -107,7 +108,7 @@ cargo clippy --bin img-server -- -D warnings
 cargo test --bin img-server
 cargo build --release
 
-# 端到端 HTTP 测试（真实启动进程，覆盖登录/强制改密/API 分类缓存头、上传/读取/删除、分页搜索、缩略图、WebP 协商与 token 兼容）
+# 端到端 HTTP 测试（真实启动进程，覆盖登录/强制改密/API 分类缓存头、上传/读取/删除、分页搜索、缩略图、无后缀重定向/带后缀缓存与 token 兼容）
 make test-e2e
 # 或构建后运行：
 python3 scripts/e2e_test.py --build

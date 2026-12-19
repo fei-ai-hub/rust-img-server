@@ -8,7 +8,8 @@
 | --- | --- | --- | --- |
 | 管理/会话/上传/缩略图 API（v2 + 旧版） | `/api/*`（`/api/v2/images*`、`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*`） | `private, no-store` | **不缓存 / 绕过缓存** |
 | 兼容别名 | `POST /upload`（同 `/api/upload`）；`GET /thumbnail?path=...`（`307` 到 `/api/thumbnail?path=...`）；`/thumbnails/*path`（`404`） | `no-store` | 不缓存 |
-| 新公开图片 | `GET /i/{id}`（无扩展名，按 `Accept` 协商 WebP/原图） | `public, max-age=31536000, immutable`；`Vary: Accept` | 可长缓存，需区分 `Accept` |
+| 公开图片统一入口（无后缀） | `GET /i/{id}`（`302` 重定向到带后缀 URL） | `no-store`（无 `Vary`） | 不缓存 |
+| 公开图片缓存目标（带后缀） | `GET /i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif` | `public, max-age=31536000, immutable`（无 `Vary`） | 可长缓存；无需请求头缓存键 |
 | 旧公开图片（迁移期） | `GET /uploads/*path` | `public, max-age=31536000, immutable`；固定原图、无 `Vary` | 可长缓存，迁移完成后移除 |
 | Web 静态资源 | `/`、`/assets/app.css`、`/assets/app.js` | `no-cache` | `/` 遵循源站或部署后清理；`/assets/*` 按含 `?v=` 完整 URL 缓存 |
 | 健康检查 | `/healthz`、`/readyz` | `no-store` | 不缓存 |
@@ -24,7 +25,7 @@
 - 如果请求带有 `Authorization` 头，则只按 Bearer token 校验，不会回退到 Cookie 会话。
 - 会话处于 `must_change_password=true` 时，访问 `/api/*` 业务接口（含 `/api/v2/images*`、`GET /api/images`、`DELETE /api/images/*path`、`POST /api/upload` 及 `/upload` 别名）返回 `403` 和 `{"error":"password_change_required"}`。
 - 所有 `/api/*` 响应（含错误响应）均带 `Cache-Control: private, no-store`；`/healthz`、`/readyz` 带 `Cache-Control: no-store`。
-- `GET /i/{id}`、`GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
+- `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
 - 元数据索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存默认 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存默认 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖）；这些文件不属于公开上传目录。
 
 
@@ -173,24 +174,43 @@ Content-Type: application/json
 
 ## 读取图片
 
-### `GET /i/{id}`（新公开访问地址）
+### `GET /i/{id}`（无后缀统一入口，重定向）
 
-公开接口，无需鉴权。`id` 为数据库中的 32 位 hex 图片 ID（无扩展名 URL）。
+公开接口，无需鉴权。`id` 为数据库中的 32 位 hex 图片 ID（无扩展名 URL）。不返回图片内容，而是按源图格式与 `Accept` 返回 `302 Found`：
 
-成功响应 `200 OK`：
+| 源图 MIME | 客户端 `Accept` | `Location` |
+| --- | --- | --- |
+| `image/png` | 显式包含 `image/webp` 且 `q > 0` | `/i/{id}.webp` |
+| `image/png` | 其他（无 Accept、`*/*`、`q=0` 等） | `/i/{id}.png` |
+| `image/jpeg` | 显式包含 `image/webp` 且 `q > 0` | `/i/{id}.webp` |
+| `image/jpeg` | 其他 | `/i/{id}.jpg` |
+| `image/webp` | 任意 | `/i/{id}.webp` |
+| `image/gif` | 任意（GIF 不转 WebP） | `/i/{id}.gif` |
 
-- 响应体为图片字节流，带 `Content-Length`
-- `Content-Type` 根据实际输出格式设置：
-  - 源图为 PNG/JPEG 且 `Accept` 显式包含 `image/webp`（`q > 0`）→ 懒生成并缓存 WebP，`Content-Type: image/webp`（质量 80，保留透明）
-  - 源图为 GIF → 原始 `image/gif`（不转 WebP，保留动图）
-  - 源图为 WebP → 原始 `image/webp`
-  - 其他/无显式 WebP 请求 → 原始文件字节与存储的 Content-Type
-- `Vary: Accept`
-- `Cache-Control: public, max-age=31536000, immutable`
+成功响应 `302 Found`：
+
+- `Location: /i/{id}.{ext}`（相对路径）
+- `Cache-Control: no-store`（浏览器与 CDN 均不缓存该跳转；禁止 `301/308`）
 - `X-Content-Type-Options: nosniff`
-- WebP 转换/缓存写入失败时自动回退原始文件；缩略图与 WebP 转换仍共享 `spawn_blocking` 和总并发上限 2
+- 空 body，不带 `Vary`
 
-错误响应：`404`（ID 不存在/非法、文件不存在或非普通文件）。
+错误响应：`404`（ID 不存在/非法、文件不存在或非普通文件）、`500`（数据库/元数据读取失败）。
+
+### `GET /i/{id}.{ext}`（带后缀缓存地址）
+
+公开接口，无需鉴权。`id` 为 32 位 hex 图片 ID，`ext` 仅支持小写 `webp`、`png`、`jpg`、`jpeg`、`gif`，且 ID 与后缀之间只允许一个点；非法路径、未知后缀或格式不匹配返回 `404`。
+
+成功响应 `200 OK` 统一带：实际 `Content-Type`、`Content-Length`、`X-Content-Type-Options: nosniff`、`Cache-Control: public, max-age=31536000, immutable`，不带 `Vary`。
+
+- `.webp`：
+  - 源图为 `image/png`/`image/jpeg`：懒生成并缓存 WebP（质量 80，保留透明，缓存 `data/webp/`），成功返回 `image/webp`；转换/缓存写入失败回退原始文件字节与原 MIME
+  - 源图已是 `image/webp`：原样返回 `image/webp`
+  - 源图为 GIF 或其他不可转换格式：返回 `406 Not Acceptable`（不返回图片缓存头）
+- `.png`：仅 `image/png` 源图返回原图字节与 `image/png`，否则 `404`
+- `.jpg` / `.jpeg`：仅 `image/jpeg` 源图返回原图字节与 `image/jpeg`，否则 `404`
+- `.gif`：仅 `image/gif` 源图返回原图字节与 `image/gif`，否则 `404`
+- 缩略图与 WebP 转换仍共享 `spawn_blocking` 和总并发上限 2
+- 无后缀入口与带后缀缓存 URL 均由 v2 API 返回的 `url: /i/{id}` 驱动；客户端跟随 `302` 后落到带后缀 URL，CDN 按该 URL 缓存。
 
 ### `GET /uploads/*path`（旧版兼容，迁移期保留）
 
