@@ -121,12 +121,12 @@ docker compose start rust-img-server
 | 分类 | 路径 | 源站缓存头 | CDN 要求 |
 | --- | --- | --- | --- |
 | 管理/鉴权/上传/缩略图 API（含 v2） | `/api/*` | `private, no-store` | **不缓存 / 绕过缓存** |
-| 新公开图片 | `/i/{id}` | `public, max-age=31536000, immutable`；`Vary: Accept` | 可长缓存，需按 `Accept` 区分 WebP/原图 |
+| 新公开图片 | `/i/{id}`（原图）、`/i/{id}/webp`（WebP） | `public, max-age=31536000, immutable`（无 `Vary`） | 可长缓存；按 URL 区分，无需请求头缓存键 |
 | 旧公开图片（迁移期） | `/uploads/*path` | `public, max-age=31536000, immutable`（固定原图，无 `Vary`） | 可长缓存，迁移后移除 |
 | Web 静态资源 | `/`、`/assets/*` | `no-cache` | `/assets/*` 按含 `?v=` 的完整 URL 缓存；`/` 遵循源站或部署后清理 |
 | 健康检查 | `/healthz`、`/readyz` | `no-store` | 不缓存 |
 
-- **关键要求**：使用 CDN 时必须关闭源站 Nginx/OpenResty 反向代理缓存（`proxy_cache off`），只保留 CDN 一层缓存；Nginx 只做转发，不要额外添加/覆盖 `Cache-Control` 头。两层缓存并存会导致 CDN 清缓存无效、已鉴权响应被 Nginx 缓存后泄露、WebP/原图 `Vary: Accept` 串缓存。
+- **关键要求**：使用 CDN 时必须关闭源站 Nginx/OpenResty 反向代理缓存（`proxy_cache off`），只保留 CDN 一层缓存；Nginx 只做转发，不要额外添加/覆盖 `Cache-Control` 头。两层缓存并存会导致 CDN 清缓存无效、已鉴权响应被 Nginx 缓存后泄露、不同格式 URL 缓存串用。
 - 必须在 CDN 控制台配置 `/api/*` 不缓存，不能只依赖源站 `Cache-Control`。如果 CDN 开启“忽略源站 Cache-Control / 缓存全部 200”，已鉴权的 `/api/images`、`/api/thumbnail` 响应可能被边缘缓存并泄露给未鉴权访问。
 - 排查时注意区分：`EO-Cache-Status` 是 EdgeOne 缓存状态，`X-Cache` 往往来自 Nginx/OpenResty 反代缓存；`EO-Cache-Status: MISS` 同时出现 `X-Cache: HIT` 基本可确定存在上游反代缓存。
 - EdgeOne 推荐规则、旧路径迁移和自检命令见 [docs/cdn.md](cdn.md)；每次发布后确认 `/` 已刷新到新的 `?v=` 静态资源版本。

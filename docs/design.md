@@ -5,7 +5,7 @@
 `rust-img-server` 是一个单进程、单文件的 Rust/axum 0.3 图片服务：
 
 - `POST /api/v2/images`：校验 `UPLOAD_TOKEN`/会话后接收原始二进制图片（`Content-Type` + body ≤ 7 MiB），校验格式/宽高并写入 `uploads/YYYY/MM/DD/<id>.<ext>`，同步写入 SQLite 索引，返回 `201` 与 `id`/`url: /i/{id}` 等元数据。
-- `GET /i/{id}`：新的公开无扩展名访问地址；按 `Accept` 协商返回原图或懒生成缓存 WebP（png/jpeg 源），`Vary: Accept`、公开长缓存。
+- `GET /i/{id}`：新的公开无扩展名原图地址，始终返回原图字节与存储 MIME；`GET /i/{id}/webp` 为明确 WebP 变体地址（png/jpeg 源懒生成缓存，已有 WebP 原样，GIF 返回 406）。两个 URL 独立、无 `Vary`，公开长缓存，CDN 免费版可按 URL 正确缓存。
 - `GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`：受鉴权保护的新版分页/搜索、删除与 JPEG 缩略图接口。
 - 旧接口迁移期保留：`POST /api/upload` 与 `POST /upload`（base64 JSON）、`GET /uploads/*path`（降级为固定返回原图，不做 WebP 协商）、`GET /api/thumbnail?path=...`、`GET /api/images`（额外返回 `id`/`url` 映射）、`DELETE /api/images/*path`。
 - `GET /healthz`、`GET /readyz`：供 Compose healthcheck 和负载均衡探活。
@@ -30,7 +30,8 @@ HTTP 请求
   ├── /api/thumbnail?path=...  → 旧版缩略图（迁移期保留）
   ├── /api/upload, /upload     → 旧版 base64 JSON 上传（迁移期保留）
   ├── /thumbnail               → 旧 307 兼容跳转
-  ├── /i/{id}                  → 无扩展名公开访问 → Accept 协商（WebP/原图）→ 流式响应
+  ├── /i/{id}                  → 无扩展名公开原图访问 → 流式响应
+  ├── /i/{id}/webp             → 明确 WebP 变体访问 → 懒生成/缓存 WebP（不可转换返回 406）
   └── /uploads/*path           → 旧公开路径（迁移期保留，仅原图字节）
 ```
 
@@ -45,7 +46,7 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 - `UploadAuth` 实现 `FromRequest`，仅接受 `Authorization: Bearer <token>`，使用手写常量时间比较；失败统一返回 `401` 并带 `WWW-Authenticate: Bearer`。该类型保留供 Bearer 兼容路径和既有测试使用。
 - `ApiAuth` 实现双鉴权：请求存在 `Authorization` 头时只校验 Bearer token（不回退 Cookie）；否则校验 `img_server_session` Cookie 会话，必须是已改密会话且非安全方法带正确 `X-CSRF-Token`。Bearer token 路径行为与之前一致。
 - 新 `/api/v2/*` 与旧 `/api/*` 管理接口统一按 `ApiAuth` 保护；`/upload`、`/thumbnail` 仅为旧兼容别名（其中 `/thumbnail` 返回 `307` 到 `/api/thumbnail`）。
-- `GET /i/{id}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 不挂鉴权；`/healthz`、`/readyz` 响应 `Cache-Control: no-store`。
+- `GET /i/{id}`、`GET /i/{id}/webp`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 不挂鉴权；`/healthz`、`/readyz` 响应 `Cache-Control: no-store`。
 
 ## 上传流程与资源限制
 
@@ -70,7 +71,7 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 ## 缩略图与 WebP 协商
 
 - 缩略图：新 `GET /api/v2/images/{id}/thumbnail` 按 ID 查路径，旧 `GET /api/thumbnail?path=...` 按路径查，均需要 `ApiAuth`，拒绝符号链接/祖先符号链接/非法组件/非图片。首次访问在 `spawn_blocking` 中解码原图，等比缩放至最长边 480px，透明图合成白底后以 JPEG 质量 75 编码，原子写入 `data/thumbnails/<relative>.jpg`；后续访问按缓存大于等于源修改时间判断复用，源更新后重建。响应带 `private, no-store`；旧 `/thumbnail?path=...` 返回 `307` 到 `/api/thumbnail`。
-- 原图 WebP：新 `GET /i/{id}` 公开，无扩展名 URL；按数据库记录的 MIME 判断，仅当源为 `image/png`/`image/jpeg` 且 `Accept` 显式包含 `image/webp` q>0 时，在 `spawn_blocking` 中解码并以 libwebp 有损质量 80 编码（RGBA 源保留透明通道），原子写入 `data/webp/<relative>.webp`；GIF/已有 WebP 不转换；无显式 WebP / `*/*` / `q=0` 返回原始字节与原存储 `Content-Type`。所有 `/i/{id}` 响应带 `Vary: Accept`；转换失败/缓存不可写时回退原图读取。
+- 原图与 WebP URL：`GET /i/{id}` 始终返回原始字节与存储 MIME；`GET /i/{id}/webp` 按数据库 MIME 判断：`image/png`/`image/jpeg` 在 `spawn_blocking` 中解码并以 libwebp 有损质量 80 编码（RGBA 保留透明），写入 `data/webp/<relative>.webp`；已有 `image/webp` 原样返回；GIF 等不可转换格式返回 `406`；转换/缓存失败回退原图。两个 URL 均不带 `Vary`，公开长缓存，CDN 可按 URL 区分（无需 HTTP 请求头缓存键）。
 - 旧 `GET /uploads/*path` 迁移期保留但降级为固定返回原图字节，不做 WebP 协商、不发 `Vary: Accept`。
 - 缩略图与 WebP 生成共用 `Semaphore(2)` 限制并行转换数，转换与缓存读写不阻塞异步运行时。
 
@@ -78,7 +79,7 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 
 - 为避免路径穿越，拒绝任何包含 `..` 的路径，并按 `Path::components()` 额外拒绝 `ParentDir`/`RootDir`/`Prefix`。
 - 仅返回 `uploads/` 下的普通文件；不存在或非文件返回 `404` plain text。
-- 使用 `Body::channel` 按 `64 KiB` 分块流式读取，响应带 `Content-Length`、`Content-Type`、`X-Content-Type-Options: nosniff` 和长缓存头 `Cache-Control: public, max-age=31536000, immutable`；`/i/{id}` 额外带 `Vary: Accept`，旧 `/uploads/*path` 不带 `Vary`。
+- 使用 `Body::channel` 按 `64 KiB` 分块流式读取，响应带 `Content-Length`、`Content-Type`、`X-Content-Type-Options: nosniff` 和长缓存头 `Cache-Control: public, max-age=31536000, immutable`；`/i/{id}`、`/i/{id}/webp`、旧 `/uploads/*path` 均不带 `Vary`。
 - 当前 `serve_image` 不拒绝 symlink；删除与缩略图路径逐级使用 `symlink_metadata` 拒绝符号链接。如需更强隔离可在后续为原图读取增加 canonicalize 前缀校验。
 
 ## Web 管理界面与管理 API
@@ -101,7 +102,7 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 
 - `/healthz` 返回 `{"status":"ok"}`，`/readyz` 返回 `{"status":"ready"}`，Compose healthcheck 使用 `/readyz`。
 - 日志使用 `env_logger`/stderr；上传失败错误只记录路径与错误原因，不记录 token。
-- 接口缓存分类：`/api/*`（含 `/api/v2/*`）为禁止共享缓存的动态/受保护 API（`private, no-store`）；`/i/{id}` 为可 CDN 缓存且按 `Accept` 变体的公开图片（`Vary: Accept`）；旧 `/uploads/*path` 迁移期固定返回原图；`/healthz`、`/readyz` 为 `no-store` 运维探活；`/` 与 `/assets/*` 为源站 `no-cache` 的 Web 静态资源。CDN 配置规范见 `docs/cdn.md`；使用 CDN 时源站 Nginx/OpenResty 反代必须关闭 `proxy_cache`，只保留 CDN 单层缓存。
+- 接口缓存分类：`/api/*`（含 `/api/v2/*`）为禁止共享缓存的动态/受保护 API（`private, no-store`）；`/i/{id}`（原图）与 `/i/{id}/webp`（WebP）为可 CDN 按 URL 缓存的公开图片（无 `Vary`）；旧 `/uploads/*path` 迁移期固定返回原图；`/healthz`、`/readyz` 为 `no-store` 运维探活；`/` 与 `/assets/*` 为源站 `no-cache` 的 Web 静态资源。CDN 配置规范见 `docs/cdn.md`；使用 CDN 时源站 Nginx/OpenResty 反代必须关闭 `proxy_cache`，只保留 CDN 单层缓存。
 - 尚未实现 Prometheus `/metrics`、结构化 JSON 日志、请求 ID；这些作为后续可观测性改进项。
 
 ## 容器与部署设计

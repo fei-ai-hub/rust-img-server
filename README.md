@@ -4,7 +4,7 @@
 
 当前版本：`v1.7.0`。
 
-一个单文件 Rust/axum 图片上传与读取服务：新上传接口 `POST /api/v2/images` 校验 token/会话后接收原始二进制图片并落盘，公开访问地址 `GET /i/{id}` 不带扩展名并按 `Accept` 返回原图或 WebP；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
+一个单文件 Rust/axum 图片上传与读取服务：新上传接口 `POST /api/v2/images` 校验 token/会话后接收原始二进制图片并落盘，公开原图地址 `GET /i/{id}` 不带扩展名并始终返回原图，WebP 变体使用 `GET /i/{id}/webp`（按 URL 区分格式，便于 CDN 缓存）；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
 
 - 接口参考：[docs/api.md](docs/api.md)
 - CDN 与接口缓存分类：[docs/cdn.md](docs/cdn.md)
@@ -30,18 +30,18 @@
 | `RUST_IMG_SERVER_MEM_LIMIT` | Compose 内存限制 | `1g` |
 | `RUST_IMG_SERVER_CPUS` | Compose CPU 限制 | `2.0` |
 
-新管理 API `POST /api/v2/images`、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 同时支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）。旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结；`POST /upload` 为旧兼容别名，`GET /thumbnail?path=...` 以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /i/{id}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
+新管理 API `POST /api/v2/images`、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 同时支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）。旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结；`POST /upload` 为旧兼容别名，`GET /thumbnail?path=...` 以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /i/{id}`、`GET /i/{id}/webp`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
 
 ### CDN 缓存分类
 
 - **使用 CDN 时必须关闭源站 Nginx/OpenResty 反向代理缓存（`proxy_cache off`）**，只保留 CDN 一层缓存；Nginx 仅做转发，不额外注入/覆盖 `Cache-Control`。
 - 所有动态/受保护管理 API 统一在 **`/api/*`** 下，源站响应强制 `Cache-Control: private, no-store`；使用 CDN 时必须对 `/api/*` 配置**不缓存/绕过缓存**。
-- 新公开图片 `GET /i/{id}`（无扩展名）可被 CDN 长缓存（`public, max-age=31536000, immutable`），响应带 `Vary: Accept`，CDN 缓存键必须区分 WebP/原图（或关闭该路径缓存）。
-- 旧 `GET /uploads/*path` 迁移期保留并固定返回原图字节（不协商 WebP、无 `Vary`），迁移完成后移除。
+- 新公开图片 `GET /i/{id}`（原图，无扩展名）和 `GET /i/{id}/webp`（WebP 变体）是两个独立 URL，可被 CDN 按 URL 长缓存（`public, max-age=31536000, immutable`），均不返回 `Vary`；无需请求头 Cache Key，EdgeOne 免费版可用。
+- 旧 `GET /uploads/*path` 迁移期保留并固定返回原图字节（无 `Vary`），迁移完成后移除。
 - `/healthz`、`/readyz` 响应 `no-store`；`/` 与 `/assets/*` 源站为 `no-cache`，其中静态资源使用 `?v=<version>` 版本化查询参数。
 - 完整分类表、EdgeOne 推荐规则与自检命令见 [docs/cdn.md](docs/cdn.md)。
 
-新公开访问 `GET /i/{id}` 不带扩展名：源图为 png/jpg/jpeg 且请求头显式包含 `Accept: image/webp`（q>0）时懒生成并缓存 WebP 返回，响应带 `Vary: Accept`（转换失败回退原图）；GIF 动图、已是 WebP 的文件以及 `*/*`、`image/webp;q=0` 等请求返回原文件字节与存储的 MIME。旧 `GET /uploads/*path` 迁移期保留但降级为只返回原图字节（不做 WebP 协商、无 `Vary`）。
+新公开访问 `GET /i/{id}` 不带扩展名并始终返回原图字节与存储 MIME；需要 WebP 时使用独立地址 `GET /i/{id}/webp`（PNG/JPEG 懒生成缓存 WebP，质量 80 保留透明，失败回退原图；已有 WebP 原样返回；GIF 返回 406，调用方回退 `/i/{id}`）。两个 URL 独立缓存、无 `Vary`，不依赖 `Accept` 或 CDN 请求头缓存键。旧 `GET /uploads/*path` 迁移期保留但降级为只返回原图字节。
 
 > 上传接口只限制请求大小和并发；per-IP 速率限制、磁盘配额和请求总超时建议放在 TLS 反向代理层配置。公网部署不要把 3000 端口直接暴露到公网。
 

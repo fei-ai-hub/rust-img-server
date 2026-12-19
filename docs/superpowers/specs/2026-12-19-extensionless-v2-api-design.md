@@ -74,3 +74,13 @@
 - 单元测试覆盖：旧库 schema 迁移/ID 回填、v2 上传校验/错误码、v2 分页搜索/删除/缩略图、`/i/{id}` Accept 协商/回退、旧 `/uploads` 只出原图、旧列表映射字段。
 - E2E 覆盖：v2 上传、列表分页搜索、缩略图鉴权、`/i/{id}` 原图/WebP、旧接口兼容、删除/重启持久化。
 - `cargo fmt --check`、`clippy -D warnings`、`cargo test --bin img-server`、`python3 scripts/e2e_test.py --build`、`node --check web/app.js`、compose config、aarch64 check。
+
+
+## 变更记录（2026-12-19）
+
+由于 EdgeOne 免费版自定义 Cache Key 不支持 HTTP 请求头，且 `/i/{id}` 按 `Accept` 协商会被 CDN 按 URL 串缓存，已调整为**按 URL 区分格式**：
+
+- `GET /i/{id}`：始终返回原图与存储 MIME，无 `Vary`；
+- `GET /i/{id}/webp`：WebP 变体（PNG/JPEG 懒生成缓存，已有 WebP 原样，GIF 返回 406，转换失败回退原图），无 `Vary`；
+- v2 API 响应增加 `webp_url`；
+- 两个 URL 可被 EdgeOne 免费版按默认 URL 缓存键直接缓存，不再需要自定义请求头 Cache Key。
