@@ -36,8 +36,8 @@
 
 - **使用 CDN 时必须关闭源站 Nginx/OpenResty 反向代理缓存（`proxy_cache off`）**，只保留 CDN 一层缓存；Nginx 仅做转发，不额外注入/覆盖 `Cache-Control`。
 - 所有动态/受保护管理 API 统一在 **`/api/*`** 下，源站响应强制 `Cache-Control: private, no-store`；使用 CDN 时必须对 `/api/*` 配置**不缓存/绕过缓存**。
-- 新公开入口 `GET /i/{id}`（无扩展名）返回 `302` + `Cache-Control: no-store`，不缓存；带后缀的 `/i/{id}.{ext}` 返回 `200` + `public, max-age=31536000, immutable`，无 `Vary`，CDN 按 URL 直接长缓存。**EdgeOne 等 CDN 无需配置规则**，默认缓存策略即可让无后缀重定向不缓存、带后缀图片走 CDN（含 WebP）。
-- 升级后若旧版 `/i/{id}` 缓存过 `200` 响应，需清理一次 CDN `/i/*` 缓存，避免 `immutable` 旧响应继续命中。
+- 新公开入口 `GET /i/{id}`（无扩展名）返回 `302` + `Cache-Control: no-store`，不缓存；带后缀的 `/i/{id}.{ext}` 返回 `200` + `public, max-age=31536000, immutable`，无 `Vary`，CDN 按 URL 直接长缓存。**`/i/*` 无需新增 EdgeOne 规则**（免费版可用），默认策略或现有强制缓存 200 规则下 `302` 都不缓存、带后缀图片走 CDN（含 WebP）；但若站点有“忽略源站 Cache-Control 强制缓存 200”的规则（当前生产域名有），必须保留 `/api/*`、`/thumbnail` 不缓存规则。
+- 升级后若旧版 `/i/{id}` 缓存过 `200` 响应，需清理一次 CDN `/i/*` 缓存并移除旧的 `/i/*` 覆盖规则，避免 `immutable` 旧响应继续命中。
 - 旧 `GET /uploads/*path` 迁移期保留并固定返回原图字节（不协商 WebP、无 `Vary`），迁移完成后移除。
 - `/healthz`、`/readyz` 响应 `no-store`；`/` 与 `/assets/*` 源站为 `no-cache`，其中静态资源使用 `?v=<version>` 版本化查询参数。
 - 完整分类表、EdgeOne 推荐规则与自检命令见 [docs/cdn.md](docs/cdn.md)。

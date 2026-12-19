@@ -6,7 +6,7 @@
 - **公开图片内容**：
   - `GET /i/{id}`（无后缀，统一复制链接）：动态入口，按源图格式与 `Accept` 返回 `302` 重定向到带后缀 URL，响应 `Cache-Control: no-store`，不缓存、无 `Vary`。
   - `GET /i/{id}.{ext}`（带后缀，`ext` 为 `webp`/`png`/`jpg`/`jpeg`/`gif`）：实际图片内容，`Cache-Control: public, max-age=31536000, immutable`，无 `Vary`，CDN 可直接按 URL 长缓存。
-  - **无需在 EdgeOne 配置规则**：默认缓存策略下 `302` 不缓存、带后缀的 `200 + max-age` 直接缓存；WebP 通过 `302 → /i/{id}.webp` 自然走 CDN。
+  - **`/i/*` 图片路径无需新增 EdgeOne 规则**：默认策略或现有“强制缓存 200 GET”规则下，`302` 都因非 `200/206` 不缓存，带后缀的 `200` 按 URL 缓存；WebP 通过 `302 → /i/{id}.webp` 自然走 CDN。EdgeOne 免费版可用（仅按 URL 缓存，不依赖 HTTP 请求头 Cache Key）。
   - 旧 `GET /uploads/*path` 仅在迁移期保留，已降级为只返回原图字节。
 - **健康检查保留根路径 `/healthz`、`/readyz`**：方便 Compose / 负载均衡探活，响应 `Cache-Control: no-store`，CDN 不缓存。
 - **Web 静态资源**：`/` 与 `/assets/*` 源站 `Cache-Control: no-cache`，其中 `index.html` 引用的 CSS/JS 带版本查询参数（如 `?v=1.7.0`），升级后 URL 自动变化。
@@ -88,9 +88,11 @@ grep -RInE 'Cache-Control|no-cache|X-Cache|proxy_cache|ngx\.header' /etc/nginx /
 
 故障特征：域名响应同时出现 `EO-Cache-Status: MISS` 和 `X-Cache: HIT`，或鉴权 `200` 响应被未鉴权请求复用，或 `/uploads/*`、`/i/*` 响应被插入 `no-cache`，优先排查 Nginx/反代层缓存及响应头改写。
 
-## EdgeOne 无需规则：默认缓存策略即可工作
+## EdgeOne 图片缓存：`/i/*` 无需新增规则（须保留既有 API 防护）
 
-本项目采用“无后缀 302 重定向 + 带后缀 URL 缓存”的设计，**不需要在 EdgeOne 配置规则引擎或自定义 Cache Key**。EdgeOne 默认缓存策略的行为：
+本项目采用“无后缀 302 重定向 + 带后缀 URL 缓存”的设计，**不需要为 `/i/*` 新增规则引擎规则或自定义 Cache Key**；EdgeOne 免费版即可按 URL 缓存带后缀图片。注意：免新增规则仅针对图片路径；如果站点已有“忽略源站 `Cache-Control`、强制缓存 200 GET”的规则（当前生产 `pic.feilewu.cn` 即如此），**必须继续保留 `/api/*`、`/thumbnail` 等不缓存规则**，不能依赖源站 `private, no-store` 来阻止强制缓存。
+
+EdgeOne 默认缓存策略的行为：
 
 1. 缓存规则只对源站 `200/206` 生效；`404` 默认缓存 10 秒；其他状态码（包括 `302/307`）不缓存。
 2. 源站响应带 `Cache-Control: private`、`no-store` 或 `no-cache` 时不缓存；带 `s-maxage`、`max-age` 或 `Expires` 时按对应时间缓存。
@@ -98,27 +100,30 @@ grep -RInE 'Cache-Control|no-cache|X-Cache|proxy_cache|ngx\.header' /etc/nginx /
 
 对应到本服务：
 
-- `GET /i/{id}` 返回 `302` + `Cache-Control: no-store` → EdgeOne 默认不缓存（状态码和响应头双重保证）。
-- `GET /i/{id}.webp` / `.png` / `.jpg` / `.jpeg` / `.gif` 返回 `200` + `Cache-Control: public, max-age=31536000, immutable` → EdgeOne 按 `max-age` 缓存一年；URL 本身区分格式，无需自定义 Cache Key。
+- `GET /i/{id}` 返回 `302` + `Cache-Control: no-store` → EdgeOne 不缓存该重定向：默认策略因非 `200/206` 不缓存；即使站点配置了“强制缓存 200 GET”规则，`302` 不是 200 也不会被缓存。`no-store` 同时阻止浏览器缓存。
+- `GET /i/{id}.webp` / `.png` / `.jpg` / `.jpeg` / `.gif` 返回 `200` + `Cache-Control: public, max-age=31536000, immutable` → 默认策略按 `max-age` 缓存一年；若站点已有强制缓存 200 GET 规则，则该 200 按站点规则缓存。两种情况下 URL 本身都区分格式，无需自定义 Cache Key。
 - 浏览器每次访问无后缀链接会先拿到一个不缓存的 `302`，随后请求带后缀 URL；第二次起带后缀 URL 由 CDN 直接返回（可观察 `EO-Cache-Status: HIT`），WebP 由此走 CDN 缓存与分发。
 
-### 前提条件（避免覆盖默认策略）
+### 前提条件（避免覆盖图片缓存或削弱 API 防护）
 
-- EdgeOne **全局节点缓存策略保持默认**，不要设置为“忽略源站 Cache-Control”或“缓存全部 200”。
-- **不要存在 `/i/*` 的“不缓存”或“强制缓存”规则/自定义 Cache Key 规则**；如果之前配置过，需删除，否则会覆盖带后缀 URL 的默认策略。
-- 如果配置了 `/api/*` 不缓存规则，仍可保留；即使不配置规则，源站 `/api/*` 的 `private, no-store` 也会被默认策略识别为不缓存（前提是没有开启“忽略源站 Cache-Control”）。
+- 检查 EdgeOne 的全局节点缓存策略与已有规则：
+  - 全局保持默认（遵循源站 `Cache-Control`）时可直接工作，但不要设置为“忽略源站 Cache-Control / 缓存全部 200”。
+  - 如果已有“忽略源站 `Cache-Control`、强制缓存 200 GET”的规则（当前生产 `pic.feilewu.cn` 即如此），`302` 仍不会缓存，带后缀 `200` 可被缓存；但**必须确认 `/api/*`、`/thumbnail` 的既有不缓存规则继续生效**，否则已鉴权的 200 响应（如 `/api/images`）会被强制缓存并可能泄露给未鉴权访问。不要为本次方案删除这些防护规则。
+- **不要存在 `/i/*` 的“不缓存”或“强制缓存”规则/自定义 Cache Key 规则**；如果之前配置过（例如为旧的 `Accept` 协商配置的规则），需删除，否则会覆盖带后缀 URL 的缓存策略。
 - 源站 Nginx/OpenResty 必须关闭 `proxy_cache`，不得额外注入或覆盖 `Cache-Control`（尤其不要注入 `no-cache`）。
-- **升级后清一次旧缓存**：发布前 `/i/{id}` 可能已缓存了 `200` 响应或旧的按 `Accept` 协商响应；由于图片响应带 `immutable` 长缓存，部署后必须清理 `/i/*` 缓存（或整个站点缓存），之后即可长期零规则运行。
+- **升级后清一次旧缓存**：发布前 `/i/{id}` 可能已缓存了 `200` 响应或旧的按 `Accept` 协商响应；由于图片响应带 `immutable` 长缓存，部署后必须清理 `/i/*` 缓存（或整个站点缓存），之后 `/i/*` 即可长期无需新增规则。
 - 默认 `404` 缓存 10 秒；不存在的 ID/后缀返回 `404` 时最多缓存 10 秒，不影响正常图片。
+- **WebP 转换失败回退**：`.webp` 转换/缓存失败时返回原图字节与原 MIME，但仍为 `200` + `immutable`，CDN 会按该 `.webp` URL 缓存原图响应直到缓存过期；修复缓存目录/源图问题后需清理对应 URL 缓存。
 
 ### EdgeOne 检查清单
 
 - [ ] **源站 Nginx/OpenResty 反代缓存已关闭（`proxy_cache off`），且未额外注入/覆盖 `Cache-Control` 头。**
-- [ ] EdgeOne 全局节点缓存策略为默认（遵循源站 `Cache-Control`），没有开启“忽略源站 Cache-Control”。
-- [ ] 没有针对 `/i/*` 的不缓存/强制缓存/自定义 Cache Key 规则覆盖默认策略。
-- [ ] `/api/*` 响应不会命中缓存：未鉴权访问 `/api/images` 始终 `401`，不会在鉴权请求之后命中缓存返回 `200`。
-- [ ] `/assets/*` 缓存键包含查询串（保留 `?v=`）；`/thumbnail`、`/upload`、`/healthz`、`/readyz` 不缓存。
+- [ ] EdgeOne 全局节点缓存策略为默认（遵循源站 `Cache-Control`），或已确认现有“忽略源站 `Cache-Control`、强制缓存 200 GET”规则与 `/api/*`、`/thumbnail` 不缓存规则并存。
+- [ ] 没有针对 `/i/*` 的不缓存/强制缓存/自定义 Cache Key 规则覆盖图片缓存策略（旧的 `Accept` 缓存规则已清理）。
+- [ ] `/api/*` 响应不会命中缓存：未鉴权访问 `/api/images` 始终 `401`，不会在鉴权请求之后命中缓存返回 `200`；`/thumbnail` 不缓存。
+- [ ] `/assets/*` 缓存键包含查询串（保留 `?v=`）；`/upload`、`/healthz`、`/readyz` 不缓存。
 - [ ] 升级后已清理 `/i/*` 旧缓存，`/i/{id}` 返回 `302` + `no-store`，`/i/{id}.{ext}` 返回 `200` + `immutable` 且后续命中 CDN。
+- [ ] EdgeOne 免费版按 URL 缓存即可（不使用 HTTP 请求头 Cache Key）。
 
 ### 快速自检命令
 
@@ -142,9 +147,9 @@ curl -sSI https://<domain>/api/images | grep -iE 'HTTP/|cache-control|www-authen
 curl -sSI 'https://<domain>/api/thumbnail?path=x.png' | grep -iE 'HTTP/|cache-control'
 ```
 
-## 可选的显式 CDN 规则（仅在需要时配置）
+## 显式 CDN 规则（按站点策略保留/补充）
 
-默认策略已经满足本方案，无需额外规则。如果后续需要固定 CDN 侧 TTL 或增加防护，可按以下优先级补充（不要覆盖 `/i/*` 的默认行为）：
+`/i/*` 图片路径不需要额外规则。但若站点存在“忽略源站 `Cache-Control`、强制缓存 200 GET”的规则（当前生产站点即如此），以下 `/api/*`、`/thumbnail` 不缓存规则是**必需**的，不是可选项；其他规则可按需补充（不要覆盖 `/i/*` 的缓存行为）：
 
 1. **`/api/*`：不缓存（绕过 CDN 缓存，强制回源）**，覆盖 `/api/v2/images*`、`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*`。
 2. **旧兼容路径：不缓存**：`/upload`、`/thumbnail`（`307`）、`/thumbnails/*`（`404`）。
