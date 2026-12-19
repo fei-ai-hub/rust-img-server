@@ -5,7 +5,7 @@
 - **动态与受保护接口统一放在 `/api/*`**：所有 `/api/*` 响应由路由层统一强制加上 `Cache-Control: private, no-store`，CDN 必须对 `/api/*` 不缓存（绕过缓存）。
 - **公开图片内容单独放在 `/uploads/*path`**：可被 CDN 长缓存；但响应带 `Vary: Accept`，CDN 需要区分 WebP 与原图表示。
 - **健康检查保留根路径 `/healthz`、`/readyz`**：方便 Compose / 负载均衡探活，响应 `Cache-Control: no-store`，CDN 不缓存。
-- **Web 静态资源**：`/` 与 `/assets/*` 源站 `Cache-Control: no-cache`，其中 `index.html` 引用的 CSS/JS 带版本查询参数（如 `?v=1.5.1`），升级后 URL 自动变化。
+- **Web 静态资源**：`/` 与 `/assets/*` 源站 `Cache-Control: no-cache`，其中 `index.html` 引用的 CSS/JS 带版本查询参数（如 `?v=1.6.0`），升级后 URL 自动变化。
 
 ## 接口分类
 
