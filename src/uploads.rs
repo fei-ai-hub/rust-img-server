@@ -299,7 +299,7 @@ pub(crate) async fn upload_v2_inner(
 
 pub(crate) async fn upload(
     Extension(store): Extension<MediaStore>,
-    _auth: ApiAuth,
+    _session: AdminSession,
     _permit: UploadPermit,
     UploadBody(body): UploadBody,
 ) -> Response<Body> {
@@ -376,7 +376,7 @@ mod tests {
     use crate::test_support::*;
 
     #[tokio::test]
-    async fn upload_route_rejects_missing_token() {
+    async fn legacy_upload_route_rejects_missing_auth() {
         let request = Request::builder()
             .method("POST")
             .uri("/upload")
@@ -393,7 +393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_route_rejects_wrong_token() {
+    async fn legacy_upload_route_rejects_invalid_bearer() {
         let request = Request::builder()
             .method("POST")
             .uri("/upload")
@@ -411,16 +411,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_route_accepts_valid_token_and_reaches_handler() {
+    async fn upload_route_rejects_api_key_bearer() {
         let request = Request::builder()
             .method("POST")
             .uri("/upload")
             .header("content-type", "application/json")
             .header(header::AUTHORIZATION, "Bearer secret")
-            .body(Body::from("not-json"))
+            .body(Body::from(r#"{"base64_img":"data:image/png;base64,AAAA"}"#))
             .unwrap();
 
         let response = app_with_token("secret").oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+            "Bearer"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_route_accepts_admin_session_and_reaches_handler() {
+        let (app, cookie, csrf) =
+            admin_app_with_limiter("secret", UploadLimiter::new(MAX_CONCURRENT_UPLOADS)).await;
+        let request = Request::builder()
+            .method("POST")
+            .uri("/upload")
+            .header("content-type", "application/json")
+            .header(header::COOKIE, &cookie)
+            .header(CSRF_HEADER, &csrf)
+            .body(Body::from("not-json"))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -445,32 +466,49 @@ mod tests {
 
     #[tokio::test]
     async fn upload_route_rejects_missing_comma() {
-        let request = upload_request(r#"{"base64_img":"data:image/png;base64"}"#);
-        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        let (app, cookie, csrf) =
+            admin_app_with_limiter("secret", UploadLimiter::new(MAX_CONCURRENT_UPLOADS)).await;
+        let request = upload_request(r#"{"base64_img":"data:image/png;base64"}"#, &cookie, &csrf);
+        let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn upload_route_rejects_unsupported_type() {
-        let request = upload_request(r#"{"base64_img":"data:image/bmp;base64,AAAA"}"#);
-        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        let (app, cookie, csrf) =
+            admin_app_with_limiter("secret", UploadLimiter::new(MAX_CONCURRENT_UPLOADS)).await;
+        let request = upload_request(
+            r#"{"base64_img":"data:image/bmp;base64,AAAA"}"#,
+            &cookie,
+            &csrf,
+        );
+        let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn upload_route_rejects_invalid_base64() {
-        let request = upload_request(r#"{"base64_img":"data:image/png;base64,@@@@"}"#);
-        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        let (app, cookie, csrf) =
+            admin_app_with_limiter("secret", UploadLimiter::new(MAX_CONCURRENT_UPLOADS)).await;
+        let request = upload_request(
+            r#"{"base64_img":"data:image/png;base64,@@@@"}"#,
+            &cookie,
+            &csrf,
+        );
+        let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn upload_route_rejects_oversized_content_length() {
+        let (app, cookie, csrf) =
+            admin_app_with_limiter("secret", UploadLimiter::new(MAX_CONCURRENT_UPLOADS)).await;
         let request = Request::builder()
             .method("POST")
             .uri("/upload")
             .header("content-type", "application/json")
-            .header(header::AUTHORIZATION, "Bearer secret")
+            .header(header::COOKIE, &cookie)
+            .header(CSRF_HEADER, &csrf)
             .header(
                 header::CONTENT_LENGTH,
                 (MAX_UPLOAD_BODY_BYTES + 1).to_string(),
@@ -478,7 +516,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
 
-        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
@@ -527,9 +565,13 @@ mod tests {
     async fn upload_route_returns_429_when_all_permits_are_held() {
         let limiter = UploadLimiter::with_timeout(1, std::time::Duration::from_millis(50));
         let held = limiter.semaphore.clone().acquire_owned().await.unwrap();
-        let app = app_with_token_and_limiter("secret", limiter);
+        let (app, cookie, csrf) = admin_app_with_limiter("secret", limiter).await;
 
-        let request = upload_request(r#"{"base64_img":"data:image/png;base64,AAAA"}"#);
+        let request = upload_request(
+            r#"{"base64_img":"data:image/png;base64,AAAA"}"#,
+            &cookie,
+            &csrf,
+        );
         let response = app.oneshot(request).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -541,10 +583,14 @@ mod tests {
     async fn upload_waits_for_permit_and_then_proceeds() {
         let limiter = UploadLimiter::with_timeout(1, std::time::Duration::from_secs(1));
         let held = limiter.semaphore.clone().acquire_owned().await.unwrap();
-        let app = app_with_token_and_limiter("secret", limiter);
+        let (app, cookie, csrf) = admin_app_with_limiter("secret", limiter).await;
 
         let handle = tokio::spawn(async move {
-            let request = upload_request(r#"{"base64_img":"data:image/png;base64,@@@@"}"#);
+            let request = upload_request(
+                r#"{"base64_img":"data:image/png;base64,@@@@"}"#,
+                &cookie,
+                &csrf,
+            );
             app.oneshot(request).await.unwrap().status()
         });
 
@@ -560,15 +606,20 @@ mod tests {
         let held = limiter.semaphore.clone().acquire_owned().await.unwrap();
         let app = app_with_token_and_limiter("secret", limiter);
 
-        let request = Request::builder()
-            .method("POST")
-            .uri("/upload")
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{"base64_img":"data:image/png;base64,AAAA"}"#))
-            .unwrap();
-
-        let response = app.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        for auth in [None, Some("Bearer secret")] {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/upload")
+                .header("content-type", "application/json");
+            if let Some(value) = auth {
+                builder = builder.header(header::AUTHORIZATION, value);
+            }
+            let request = builder
+                .body(Body::from(r#"{"base64_img":"data:image/png;base64,AAAA"}"#))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
         drop(held);
     }
 
@@ -637,10 +688,12 @@ mod tests {
     #[tokio::test]
     async fn legacy_upload_exposes_id_mapping_and_old_access_is_original_only() {
         let (store, base) = temp_media_store();
+        let state = test_auth_state();
+        let (cookie, csrf) = admin_session_cookie(&state).await;
         let app = app_with_token_limiter_auth_media(
             "secret",
             UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
-            test_auth_state(),
+            state,
             store.clone(),
         );
         let png = sample_png(4, 3);
@@ -655,7 +708,8 @@ mod tests {
                     .method("POST")
                     .uri("/api/upload")
                     .header("content-type", "application/json")
-                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header(header::COOKIE, &cookie)
+                    .header(CSRF_HEADER, &csrf)
                     .body(Body::from(body))
                     .unwrap(),
             )
@@ -673,7 +727,7 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri("/api/images")
-                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -691,6 +745,31 @@ mod tests {
             .and_then(|stem| stem.to_str())
             .unwrap();
         assert_eq!(Uuid::parse_str(stem).unwrap().to_simple().to_string(), id);
+
+        // 旧上传/列表接口不能使用 API Key Bearer
+        for (method, path, body) in [
+            ("GET", "/api/images", Body::empty()),
+            (
+                "POST",
+                "/api/upload",
+                Body::from(r#"{"base64_img":"data:image/png;base64,AAAA"}"#),
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::AUTHORIZATION, "Bearer secret")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
 
         // 旧路径只返回原图，不协商 WebP
         let response = app

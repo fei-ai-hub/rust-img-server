@@ -9,10 +9,11 @@ description: Review checklist for rust-img-server changes — auth boundary, pat
 
 ## 1. 鉴权边界
 
-- `POST /api/v2/images`、`GET /api/v2/images*`、`DELETE /api/v2/images/{id}` 以及旧 `POST /api/upload`（及 `/upload` 别名）是否仍由 `ApiAuth` 保护？新增写接口是否也挂在 `/api/*` 并鉴权？
-- token 比较是否保持常量时间；日志、错误响应、返回体里不得出现 token。
+- `POST /api/v2/images`、`GET /api/v2/images*`、`DELETE /api/v2/images/{id}`、临时解析接口与 v2 缩略图是否仍由 `ApiAuth`（有效 API Key Bearer 或管理员会话 Cookie）保护？新增写接口是否也挂在 `/api/*` 并鉴权？
+- 旧接口 `POST /api/upload`（及 `/upload` 别名）、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail` 是否只接受管理员会话 Cookie，并拒绝 `Authorization`/API Key Bearer（返回 401）？
+- 日志、错误响应、返回体里不得出现完整 API Key、Key 哈希、会话 ID 或 CSRF token。
 - `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/healthz`、`/readyz` 设计上公开，不要误加鉴权；但也别把敏感文件放进 `uploads/`。所有 `/api/*` 响应必须带 `Cache-Control: private, no-store`，`/healthz`/`/readyz` 带 `no-store`；CDN 必须绕过 `/api/*`（见 `docs/cdn.md`）。`/i/{id}` 返回 `302 + no-store`（无 `Vary`），`/i/{id}.{ext}` 返回 `200 + immutable`（无 `Vary`），旧 `/uploads/*path` 迁移期固定原图且无 `Vary`。
-- `UPLOAD_TOKEN` / `UPLOAD_TOKEN_FILE` 仍是启动 fail-fast 吗？空白 token 应拒绝。
+- 启动是否已完全移除静态 token 环境变量/文件依赖？API Key 是否只用于 v2 接口且不能管理 API Key/访问旧接口？
 - API Key：只存 SHA-256 哈希与前缀，创建响应和前端一次性显示外不得出现完整 Key/哈希；过期/撤销/无效 Key 返回 401 + `WWW-Authenticate: Bearer`；`/api/v2/api-keys*` 是否只接受管理员会话 Cookie + CSRF、拒绝 Bearer/未改密会话？最近使用时间是否只在成功鉴权后更新并按 60 秒节流？`data/api_keys.json` 是否 `0600`、损坏启动失败？
 
 ## 2. 路径与文件
@@ -35,7 +36,7 @@ description: Review checklist for rust-img-server changes — auth boundary, pat
 
 - 鉴权相关测试不得触碰文件系统；路由级用 `tower::ServiceExt::oneshot`。
 - 测试放在对应模块的 `#[cfg(test)] mod tests`（共享夹具在 `src/test_support.rs`），入口 `cargo test --bin img-server`。
-- 修 bug 时先补失败用例；改了 401 行为要覆盖 `WWW-Authenticate`；健康检查、token 文件加载等功能保持测试覆盖。
+- 修 bug 时先补失败用例；改了 401 行为要覆盖 `WWW-Authenticate`；健康检查、API Key 生命周期、旧接口仅 Cookie 与拒绝 API Key 等行为保持测试覆盖。
 
 ## 6. 部署一致性
 

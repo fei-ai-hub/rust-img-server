@@ -19,13 +19,14 @@
 
 ## 鉴权
 
-- 新管理 API 使用 `/api/v2/images*`：`POST /api/v2/images`（二进制上传）、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`；旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结，二者都支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（详见“会话与账户”）。
-- 临时迁移接口 `GET /api/v2/images/resolve?path=<旧路径或旧URL>` 仅从 SQLite 解析旧 `/uploads/*` 路径到新 `/i/{id}` 地址、ID 和带后缀链接；不扫描磁盘，迁移完成后与旧接口一起移除。
-- Bearer token 可以是静态 `UPLOAD_TOKEN`/`UPLOAD_TOKEN_FILE`，也可以是 `/api/v2/api-keys` 创建的有效 API Key（格式 `ris_` + 64 位十六进制）；过期、已撤销、无效 Key 或非 Bearer 方案返回 `401` 并带 `WWW-Authenticate: Bearer`。API Key 与静态 token 拥有相同的业务接口权限。
+- 新管理 API 使用 `/api/v2/images*`：`POST /api/v2/images`（二进制上传）、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`，支持 `Authorization: Bearer <API Key>` 或有效管理员会话 Cookie（详见“会话与账户”）。
+- 临时迁移接口 `GET /api/v2/images/resolve?path=<旧路径或旧URL>` 沿用新 API 鉴权，仅从 SQLite 解析旧 `/uploads/*` 路径到新 `/i/{id}` 地址、ID 和带后缀链接；不扫描磁盘，迁移完成后与旧接口一起移除。
+- 旧管理接口 `POST /api/upload`（及 `/upload` 别名）、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结，**只接受管理员会话 Cookie**；带 `Authorization` 头或 API Key Bearer 访问返回 `401` 并带 `WWW-Authenticate: Bearer`。
+- Bearer 仅接受 `/api/v2/api-keys` 创建的有效 API Key（格式 `ris_` + 64 位小写十六进制）；过期、已撤销、无效 Key 或非 Bearer 方案返回 `401` 并带 `WWW-Authenticate: Bearer`。`POST /api/v2/images`、`GET /api/v2/images*`、`DELETE /api/v2/images/{id}`、临时解析接口与 v2 缩略图均支持 API Key。
 - `/api/v2/api-keys*` 只接受有效管理员会话 Cookie（`must_change_password=false`），非安全方法必须携带 `X-CSRF-Token`；带 `Authorization` 头或使用 Bearer/API Key 访问返回 `401`，未改密会话返回 `403 {"error":"password_change_required"}`。
 - 兼容别名：`POST /upload` 等价于 `POST /api/upload`；`GET /thumbnail?path=...` 返回 `307` 到 `/api/thumbnail?path=...`；旧 `/thumbnails/*path` 已移除（`404`）。
-- 使用 Cookie 会话的 `POST`/`DELETE` 请求必须携带 `X-CSRF-Token: <csrf_token>`；Bearer token 请求不需要 CSRF。
-- 如果请求带有 `Authorization` 头，则只按 Bearer token 校验，不会回退到 Cookie 会话。
+- 使用 Cookie 会话的 `POST`/`DELETE` 请求必须携带 `X-CSRF-Token: <csrf_token>`；API Key 请求不需要 CSRF。
+- 新 v2 接口带 `Authorization` 头时只按 API Key Bearer 校验，不会回退到 Cookie 会话；旧接口带 `Authorization` 头直接返回 `401`。
 - 会话处于 `must_change_password=true` 时，访问 `/api/*` 业务接口（含 `/api/v2/images*`、`GET /api/images`、`DELETE /api/images/*path`、`POST /api/upload` 及 `/upload` 别名）返回 `403` 和 `{"error":"password_change_required"}`。
 - 所有 `/api/*` 响应（含错误响应）均带 `Cache-Control: private, no-store`；`/healthz`、`/readyz` 带 `Cache-Control: no-store`。
 - `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
@@ -79,7 +80,7 @@ Web 管理界面使用账号密码登录，默认账号 `admin`，初始密码�
 
 ## API Key 管理
 
-API Key 用于 `Authorization: Bearer <key>` 访问现有业务接口（上传、列表、删除、缩略图等），与静态 `UPLOAD_TOKEN` 权限相同。
+API Key 用于 `Authorization: Bearer <key>` 访问 v2 业务接口（上传、列表、删除、缩略图、临时旧路径解析等）。API Key **不能**访问旧管理接口（`POST /api/upload`、`/upload`、`/api/images*`、`/api/thumbnail`）和 API Key 管理接口。
 
 - 明文格式：`ris_` + 32 字节随机数的 64 位小写 hex（共 68 字符）。
 - 创建时明文只返回一次；服务端仅在 `data/api_keys.json` 保存 `prefix`（`ris_` + 前 8 位 hex）与 SHA-256 `key_hash`，不保存明文，日志/列表中不出现完整 Key。
@@ -174,7 +175,7 @@ API Key item 结构：
 请求头：
 
 ```http
-Authorization: Bearer <token>
+Authorization: Bearer <API Key>
 Content-Type: image/png | image/jpeg | image/webp | image/gif
 ```
 
@@ -204,12 +205,13 @@ Content-Type: image/png | image/jpeg | image/webp | image/gif
 
 ### `POST /api/upload`（旧版兼容）
 
-> 迁移期保留，行为不变；新接入使用 `POST /api/v2/images`。兼容别名 `POST /upload` 保留并共享同一处理器。
+> 迁移期保留，行为不变；新接入使用 `POST /api/v2/images`。兼容别名 `POST /upload` 保留并共享同一处理器。仅支持管理员会话 Cookie，API Key/Bearer 访问返回 `401`。
 
 请求头：
 
 ```http
-Authorization: Bearer <token>
+Cookie: img_server_session=...
+X-CSRF-Token: <csrf_token>
 Content-Type: application/json
 ```
 
@@ -239,7 +241,8 @@ Content-Type: application/json
 | 状态码 | 场景 |
 | --- | --- |
 | `400 Bad Request` | JSON 非法、缺少 `base64_img`、data URL 格式非法、base64 解码失败、图片类型不支持 |
-| `401 Unauthorized` | 未提供 token、非 `Bearer` 方案或 token 不匹配（带 `WWW-Authenticate: Bearer`） |
+| `401 Unauthorized` | 未提供有效管理员会话 Cookie、带 `Authorization` 头或会话无效（带 `WWW-Authenticate: Bearer`） |
+| `403 Forbidden` | 会话未完成改密（`password_change_required`）或非安全方法缺少/错误 `X-CSRF-Token` |
 | `408 Request Timeout` | 上传请求体读取超过 30 秒 |
 | `413 Payload Too Large` | 请求体超过 10 MiB 或解码后图片超过 7 MiB |
 | `429 Too Many Requests` | 并发上传已满且排队 2 秒仍无空闲（带 `Retry-After: 1`） |
@@ -297,11 +300,11 @@ Content-Type: application/json
 
 ### `GET /api/v2/images/{id}/thumbnail`
 
-需要 `Authorization: Bearer <token>` 或有效会话 Cookie；按图片 ID 读取 480px JPEG 缩略图（最长边 480px，质量 75，透明背景合成白底，缓存 `data/thumbnails/`，源图修改后重建）。响应 `Content-Type: image/jpeg`、`Cache-Control: private, no-store`；ID 不存在返回 `404`。
+需要 `Authorization: Bearer <API Key>` 或有效会话 Cookie；按图片 ID 读取 480px JPEG 缩略图（最长边 480px，质量 75，透明背景合成白底，缓存 `data/thumbnails/`，源图修改后重建）。响应 `Content-Type: image/jpeg`、`Cache-Control: private, no-store`；ID 不存在返回 `404`。
 
 ### `GET /api/thumbnail?path=<urlencoded>`（旧版兼容，迁移期保留）
 
-需要 `Authorization: Bearer <token>` 或有效会话 Cookie；`path` 为 `uploads/` 下的相对图片路径（URL 编码）。行为同旧缩略图接口，响应 `Content-Type: image/jpeg`、`Cache-Control: private, no-store`；旧 `/thumbnail?path=...` 返回 `307` 到本接口，`/thumbnails/*path` 已移除（`404`）。
+仅接受管理员会话 Cookie（API Key/Bearer 返回 `401`）；`path` 为 `uploads/` 下的相对图片路径（URL 编码）。行为同旧缩略图接口，响应 `Content-Type: image/jpeg`、`Cache-Control: private, no-store`；旧 `/thumbnail?path=...` 返回 `307` 到本接口，`/thumbnails/*path` 已移除（`404`）。
 
 成功响应 `200 OK`：
 
@@ -314,7 +317,7 @@ Content-Type: application/json
 
 | 状态码 | 场景 |
 | --- | --- |
-| `401 Unauthorized` | 未鉴权或 token 错误 |
+| `401 Unauthorized` | 未鉴权、带 `Authorization` 头（包括 API Key）或会话无效 |
 | `404 Not Found` | 文件不存在、非普通文件、路径非法/包含 `..`、符号链接或非支持图片扩展名 |
 | `500 Internal Server Error` | 图片解码/缩放/缓存写入失败 |
 
@@ -339,7 +342,7 @@ Content-Type: application/json
 
 ### `GET /api/v2/images`
 
-需要 `Authorization: Bearer <token>` 或有效会话 Cookie；通过 SQLite 返回图片分页列表。查询参数：`page`（默认 1）、`page_size`（默认 24，最大 100）、`q`（匹配 `path` 或 `id` 子串，`%`/`_` 按字面量处理）。v2 列表固定分页语义，不保留无参全量返回。
+需要 `Authorization: Bearer <API Key>` 或有效会话 Cookie；通过 SQLite 返回图片分页列表。查询参数：`page`（默认 1）、`page_size`（默认 24，最大 100）、`q`（匹配 `path` 或 `id` 子串，`%`/`_` 按字面量处理）。v2 列表固定分页语义，不保留无参全量返回。
 
 成功响应 `200 OK`：
 
@@ -370,7 +373,7 @@ Content-Type: application/json
 
 ### `GET /api/v2/images/resolve?path=<旧路径或旧URL>`（临时迁移接口）
 
-需要 `Authorization: Bearer <token>` 或有效会话 Cookie；仅从 SQLite 解析旧 `/uploads/*` 路径，**不扫描磁盘、不对未入 SQLite 的文件兜底**。迁移完成后与本接口一起移除别名表和旧接口。
+需要 `Authorization: Bearer <API Key>` 或有效会话 Cookie；仅从 SQLite 解析旧 `/uploads/*` 路径，**不扫描磁盘、不对未入 SQLite 的文件兜底**。迁移完成后与本接口一起移除别名表和旧接口。
 
 - `path` 必填，接受以下形式并规范化到相对 `uploads/` 路径：
   - `img/2021/06/16/20210616171819.image`
@@ -403,11 +406,11 @@ Content-Type: application/json
 
 ### `DELETE /api/v2/images/{id}`
 
-需要 `Authorization: Bearer <token>` 或有效会话 Cookie（Cookie 会话需 `X-CSRF-Token`）。按 ID 删除原图、SQLite 记录、缩略图与 WebP 缓存并清理空日期目录；成功 `204 No Content`；ID 不存在或文件缺失 `404`；鉴权失败 `401`；删除失败 `500`。
+需要 `Authorization: Bearer <API Key>` 或有效会话 Cookie（Cookie 会话需 `X-CSRF-Token`）。按 ID 删除原图、SQLite 记录、缩略图与 WebP 缓存并清理空日期目录；成功 `204 No Content`；ID 不存在或文件缺失 `404`；鉴权失败 `401`；删除失败 `500`。
 
 ### `GET /api/images`（旧版兼容，迁移期保留）
 
-需要 `Authorization: Bearer <token>` 或有效会话 Cookie；通过 SQLite 索引返回 `uploads/` 下的图片列表（只包含 png/webp/jpg/jpeg/gif 普通文件，忽略符号链接和非图片文件），按修改时间倒序、路径升序排序；`uploads/` 目录不存在时返回空列表。迁移期响应项新增 `id`、`url`（新 `/i/{id}` 地址）字段，原 `path`/`uri`/`thumbnail_uri` 保持不变。
+仅接受管理员会话 Cookie（API Key/Bearer 返回 `401`）；通过 SQLite 索引返回 `uploads/` 下的图片列表（只包含 png/webp/jpg/jpeg/gif 普通文件，忽略符号链接和非图片文件），按修改时间倒序、路径升序排序；`uploads/` 目录不存在时返回空列表。迁移期响应项新增 `id`、`url`（新 `/i/{id}` 地址）字段，原 `path`/`uri`/`thumbnail_uri` 保持不变。
 
 查询参数（均可选）：
 
@@ -448,7 +451,7 @@ Content-Type: application/json
 
 ### `DELETE /api/images/*path`（旧版兼容，迁移期保留）
 
-需要 `Authorization: Bearer <token>` 或有效会话 Cookie（Cookie 会话需 `X-CSRF-Token`）。`path` 为 `uploads/` 下的相对路径（例如 `2026/12/18/xxx.png`），只允许删除受支持的普通图片文件：
+仅接受管理员会话 Cookie（API Key/Bearer 返回 `401`，Cookie 会话需 `X-CSRF-Token`）。`path` 为 `uploads/` 下的相对路径（例如 `2026/12/18/xxx.png`），只允许删除受支持的普通图片文件：
 
 - 成功返回 `204 No Content`，同时删除 SQLite 索引记录和对应的缩略图/WebP 缓存文件，并尝试清理空的日期子目录（不删除 `uploads/` 根目录）。
 - `404 Not Found`：文件不存在、非图片扩展名、是目录或符号链接，或路径包含 `..` / 非法路径组件。

@@ -218,7 +218,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "private, no-store"
@@ -298,7 +298,6 @@ mod tests {
         assert!(html.contains("id=\"upload-input\""));
         assert!(html.contains("id=\"pagination\""));
         assert!(html.contains("method=\"post\""));
-        assert!(!html.contains("UPLOAD_TOKEN"));
     }
 
     #[tokio::test]
@@ -341,7 +340,6 @@ mod tests {
             assert!(!text.contains("https://"), "external url in {uri}");
             if uri.ends_with(".js") {
                 assert!(!text.contains("sessionStorage"));
-                assert!(!text.contains("UPLOAD_TOKEN"));
                 assert!(text.contains("/api/session"));
                 assert!(text.contains("X-CSRF-Token"));
                 assert!(text.contains("function loadSession("));

@@ -5,7 +5,7 @@
 - Docker Engine + Docker Compose v2
 - 能访问 `ghcr.io/fei-ai-hub/rust-img-server`（GHCR Public，无需登录）
 - 生产数据目录，例如 `/srv/rust-img-server/uploads`（图片原文件）和 `/srv/rust-img-server/data`（账号状态 `auth.json`、API Key 状态 `api_keys.json`、SQLite 索引 `images.db`、缩略图缓存 `thumbnails/`、WebP 缓存 `webp/`，不能放在公开的 uploads 下），容器内 UID/GID 为 `1000:1000`
-- 可打印 ASCII 的 `UPLOAD_TOKEN`（建议 `openssl rand -hex 32` 生成），或通过 `UPLOAD_TOKEN_FILE` 注入
+- 首次启动后通过 Web 管理界面登录、完成强制改密并创建 API Key（用于 v2 API 的 Bearer 鉴权；旧接口仅接受管理员会话 Cookie）
 
 生产节点**只拉取已发布镜像**，不允许 `git clone`、`docker build`、`docker compose build`、`docker compose up --build` 或调用项目构建脚本。镜像拉取失败（401/403、tag 不存在、架构不匹配、网络失败等）时停止部署并原样报告错误，不得改用本地构建、其他 registry、`latest` 或旧镜像绕过。
 
@@ -15,8 +15,7 @@
 # 1. 准备配置
 cp .env.example .env
 chmod 600 .env
-# 编辑 .env：
-#   UPLOAD_TOKEN=<openssl rand -hex 32 生成的 token>
+# 编辑 .env（无需 token 环境变量）：
 #   RUST_IMG_SERVER_DATA_DIR=/srv/rust-img-server/uploads
 #   RUST_IMG_SERVER_STATE_DIR=/srv/rust-img-server/data
 #   RUST_IMG_SERVER_BIND_ADDR=127.0.0.1
@@ -33,6 +32,8 @@ docker compose ps
 curl http://127.0.0.1:3000/readyz
 ```
 
+然后在浏览器打开管理界面，使用默认账号 `admin`（初始密码为空）登录并完成首次改密，再在「API Keys」面板创建 API Key。API Key 明文只显示一次，请妥善保存后填入调用方配置。
+
 镜像 tag 写在 `compose.yaml` 中，例如：
 
 ```yaml
@@ -41,14 +42,14 @@ image: ghcr.io/fei-ai-hub/rust-img-server:v1.10.0
 
 不要使用 `latest`，也不要省略 tag。`compose.yaml` 默认只绑定 `127.0.0.1:3000`；公网访问必须前置 Caddy、Nginx 等 TLS 反向代理，并在代理层配置 per-IP 限流与磁盘配额。
 
-## 3. 密钥配置
+## 3. 鉴权与 API Key 配置
 
-必填密钥为上传接口 token：
+服务启动不再需要静态上传 token 环境变量（旧版本遗留的 token 环境变量可删除，当前版本不会读取）。
 
-- `UPLOAD_TOKEN`：环境变量直接提供
-- `UPLOAD_TOKEN_FILE`：从文件读取 token；设置后优先于 `UPLOAD_TOKEN`
-
-token 仅允许可打印 ASCII，缺失、空白或含控制字符时服务启动失败（stderr 报错并退出码 1）。不要把 token 写入镜像、日志或提交到仓库；生产建议使用 Docker Secret 或权限为 600 的文件并通过 `UPLOAD_TOKEN_FILE` 注入。
+- **管理员会话 Cookie**：Web 管理界面登录后使用 `HttpOnly` + `SameSite=Strict` 会话 Cookie；旧管理接口（`POST /api/upload`、`/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail`）和 `/api/v2/api-keys*` 只接受管理员会话 Cookie（非安全方法需 CSRF）。
+- **API Key Bearer**：在 Web 管理界面「API Keys」面板创建，格式为 `ris_` + 64 位小写十六进制；用于 `Authorization: Bearer <API Key>` 访问 `/api/v2/images*`、临时解析接口和 v2 缩略图。
+- API Key 不能访问旧接口或管理其他 API Key；无效、过期、已撤销 Key 返回 `401` 并带 `WWW-Authenticate: Bearer`。
+- API Key 明文在创建时只显示一次；状态文件保存 Key 的 SHA-256 哈希、前缀、过期/撤销与最近使用时间，Unix 权限 `0600`。不要把完整 API Key 写入镜像、日志或提交到仓库。
 
 可选存储路径（相对容器工作目录 `/opt/work`，默认均位于持久化的 `/opt/work/data` bind mount 内）：
 
@@ -59,13 +60,7 @@ token 仅允许可打印 ASCII，缺失、空白或含控制字符时服务启�
 | `RUST_IMG_SERVER_WEBP_DIR` | 原图 WebP 缓存目录 | `data/webp` |
 | `RUST_IMG_SERVER_API_KEYS_FILE` | API Key 状态文件（只存哈希、过期/最近使用时间，`0600`） | `data/api_keys.json` |
 
-生产部署无需修改这些变量；如覆盖，路径必须位于 `/opt/work/data` 挂载下且对 uid/gid `1000:1000` 可写。API Key 通过 Web 管理界面「API Keys」面板创建和管理，明文只在创建时显示一次，状态文件 `data/api_keys.json` 随数据目录一起备份。
-
-```dotenv
-# 生成：openssl rand -hex 32
-UPLOAD_TOKEN=<token>
-# UPLOAD_TOKEN_FILE=/run/secrets/upload_token
-```
+生产部署无需修改这些变量；如覆盖，路径必须位于 `/opt/work/data` 挂载下且对 uid/gid `1000:1000` 可写。`data/auth.json` 与 `data/api_keys.json` 随数据目录一起备份。
 
 ## 4. 升级
 
@@ -133,6 +128,7 @@ docker compose start rust-img-server
 - 排查时注意区分：`EO-Cache-Status` 是 EdgeOne 缓存状态，`X-Cache` 往往来自 Nginx/OpenResty 反代缓存；`EO-Cache-Status: MISS` 同时出现 `X-Cache: HIT` 基本可确定存在上游反代缓存。
 - EdgeOne 推荐规则、旧路径迁移和自检命令见 [docs/cdn.md](cdn.md)；每次发布后确认 `/` 已刷新到新的 `?v=` 静态资源版本。
 - 升级到 v2 版本时启动会对现有 `data/images.db` 自动执行增量列迁移/回填（`id`/`mime`/宽高）并创建临时表 `legacy_image_aliases`（仅服务临时旧路径解析接口），升级前仍按流程备份 `uploads` 与 `data`；旧 `/uploads/*path` 在迁移期只返回原图字节，旧接口和临时解析接口/别名表需等业务迁移完成后再移除。
+- 移除静态 token 的版本升级后，不再读取 token 环境变量；请从 `compose.yaml`/`.env` 删除旧 token 配置，并将仍使用静态 token 的客户端迁移为 API Key + v2 接口。旧管理接口只接受管理员会话 Cookie，API Key 访问会返回 `401`；已有 `data/api_keys.json` 中的 API Key 保持有效。
 - **升级后清理 CDN `/i/*` 旧缓存并确认规则**：旧版 `/i/{id}` 可能已缓存 `200` 响应（含旧的按 `Accept` 协商内容或原图）；部署后必须清一次 `/i/*` 缓存，移除旧的 `/i/*` 缓存规则，确认 `/i/{id}` 返回 `302 + no-store`、`/i/{id}.{ext}` 返回 `200 + immutable` 并由 CDN 缓存；同时确认 `/api/*` 与 `/thumbnail` 不缓存规则仍生效。
 
 ## 8. 健康检查与排障
@@ -143,9 +139,9 @@ curl http://127.0.0.1:3000/healthz
 curl http://127.0.0.1:3000/readyz
 ```
 
-- 容器启动失败：确认 `.env` 中 `UPLOAD_TOKEN` 或 `UPLOAD_TOKEN_FILE` 已设置且为可打印 ASCII。
+- 容器启动失败：服务不再需要 token 环境变量；检查 `data/auth.json`、`data/api_keys.json` 是否为合法 JSON、数据目录是否可写，以及日志中的 SQLite/目录错误。
 - 上传返回 500：确认宿主机上传目录属主为 `1000:1000` 且可写。
-- 上传返回 401：确认客户端使用 `Authorization: Bearer <token>` 且与容器内 token 一致，或浏览器会话 Cookie 是否已登录/过期。
+- 上传返回 401：v2 接口检查 `Authorization: Bearer <API Key>` 是否有效、未过期且未撤销；旧接口检查是否使用管理员会话 Cookie（API Key 不能访问旧接口），以及会话是否过期。
 - 管理界面返回 `403 password_change_required`：当前账号尚未完成首次改密，先设置新密码；返回 403（非改密提示）：检查 Cookie 会话与 `X-CSRF-Token`。
 - 首次改密提示保存失败/500：确认 `/srv/rust-img-server/data` 存在且属主为 `1000:1000` 可写。
 - 启动失败且日志提示 media db / sqlite / 创建目录失败：确认 `/srv/rust-img-server/data` 属主为 `1000:1000` 且可写；数据库损坏时不要静默删除，先停止容器并保留现场，用备份恢复数据目录，或确认可重建索引后删除 `images.db`（启动会扫描 `uploads/` 重新对账，但账号状态 `auth.json` 不在此文件）。

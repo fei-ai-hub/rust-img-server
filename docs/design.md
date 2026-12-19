@@ -4,17 +4,17 @@
 
 `rust-img-server` 是一个单进程、模块化的 Rust/axum 0.3 图片服务：
 
-- `POST /api/v2/images`：校验 `UPLOAD_TOKEN`/会话后接收原始二进制图片（`Content-Type` + body ≤ 7 MiB），校验格式/宽高并写入 `uploads/YYYY/MM/DD/<id>.<ext>`，同步写入 SQLite 索引，返回 `201` 与 `id`/`url: /i/{id}` 等元数据。
+- `POST /api/v2/images`：校验 API Key/管理员会话后接收原始二进制图片（`Content-Type` + body ≤ 7 MiB），校验格式/宽高并写入 `uploads/YYYY/MM/DD/<id>.<ext>`，同步写入 SQLite 索引，返回 `201` 与 `id`/`url: /i/{id}` 等元数据。
 - `GET /i/{id}`：公开无扩展名统一入口；按源图 MIME 与 `Accept` 返回 `302` 到带后缀 URL（`Cache-Control: no-store`、无 `Vary`）。带后缀 `GET /i/{id}.{ext}` 返回原图或懒生成缓存 WebP，公开长缓存且无 `Vary`，便于 CDN 按 URL 缓存（WebP 通过 `302 → /i/{id}.webp` 走 CDN）。
 - `GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`：受鉴权保护的新版分页/搜索、删除与 JPEG 缩略图接口；临时迁移接口 `GET /api/v2/images/resolve?path=...` 仅查 SQLite（`images.path` + 临时别名表）把旧 `/uploads/*` 路径解析为新 `/i/{id}` 及带后缀链接，不扫描磁盘，迁移完成后与旧接口一起移除。
 - `/api/v2/api-keys`（`GET` 列表、`POST` 创建、`POST /api/v2/api-keys/{id}/revoke`、`DELETE /api/v2/api-keys/{id}`）：仅管理员会话 + CSRF 可管理的 API Key 生命周期接口。
-- 旧接口迁移期保留：`POST /api/upload` 与 `POST /upload`（base64 JSON）、`GET /uploads/*path`（降级为固定返回原图，不做 WebP 协商）、`GET /api/thumbnail?path=...`、`GET /api/images`（额外返回 `id`/`url` 映射）、`DELETE /api/images/*path`。
+- 旧接口迁移期保留：`POST /api/upload` 与 `POST /upload`（base64 JSON）、`GET /uploads/*path`（降级为固定返回原图，不做 WebP 协商）、`GET /api/thumbnail?path=...`、`GET /api/images`（额外返回 `id`/`url` 映射）、`DELETE /api/images/*path`；旧保护接口只接受管理员会话 Cookie，拒绝 `Authorization`/API Key。
 - `GET /healthz`、`GET /readyz`：供 Compose healthcheck 和负载均衡探活。
 - `GET /`、`GET /assets/app.css`、`GET /assets/app.js`：内嵌的图片管理 Web 界面静态资源。
 - `GET /api/images`、`DELETE /api/images/*path`：旧版受保护列表/删除接口（迁移期保留，列表新增 `id`/`url` 映射，数据来自 SQLite 索引）。
 - `GET /api/session`、`POST /api/session`、`POST /api/session/password`、`DELETE /api/session`：账号密码登录、强制改密/主动改密、查询会话与登出。
 
-源码按职责拆分在 `src/`：`main.rs`（启动、配置与路由组装）、`http.rs`（响应辅助、静态资源与缓存层）、`auth.rs`（账号、密码、会话、CSRF、Bearer 提取器）、`api_keys.rs`（API Key 存储、哈希、过期/撤销与最近使用时间）、`media.rs`（SQLite 索引、`MediaStore`、缩略图/WebP 缓存）、`uploads.rs`（上传限制与处理）、`public_images.rs`（`/i/*` 与旧 `/uploads/*` 输出）、`api.rs`（管理 API 与路由）；单元测试位于各模块 `#[cfg(test)] mod tests`，共享测试夹具在 `test_support.rs`。
+源码按职责拆分在 `src/`：`main.rs`（启动、配置与路由组装）、`http.rs`（响应辅助、静态资源与缓存层）、`auth.rs`（账号、密码、会话、CSRF、API Key/会话鉴权）、`api_keys.rs`（API Key 存储、哈希、过期/撤销与最近使用时间）、`media.rs`（SQLite 索引、`MediaStore`、缩略图/WebP 缓存）、`uploads.rs`（上传限制与处理）、`public_images.rs`（`/i/*` 与旧 `/uploads/*` 输出）、`api.rs`（管理 API 与路由）；单元测试位于各模块 `#[cfg(test)] mod tests`，共享测试夹具在 `test_support.rs`。
 
 ## 架构
 
@@ -28,9 +28,9 @@ HTTP 请求
   ├── /api/v2/images/resolve   → GET 临时旧路径解析（仅 SQLite images/别名 → /i/{id}）
   ├── /api/v2/images/:id       → DELETE 删除原图/索引/缓存
   ├── /api/v2/images/:id/thumbnail → GET 受保护 480px JPEG 缩略图
-  ├── /api/images*             → 旧版列表/删除（迁移期保留，列表带 id/url 映射）
-  ├── /api/thumbnail?path=...  → 旧版缩略图（迁移期保留）
-  ├── /api/upload, /upload     → 旧版 base64 JSON 上传（迁移期保留）
+  ├── /api/images*             → 旧版列表/删除（迁移期保留，管理员 Cookie，拒绝 API Key）
+  ├── /api/thumbnail?path=...  → 旧版缩略图（迁移期保留，管理员 Cookie）
+  ├── /api/upload, /upload     → 旧版 base64 JSON 上传（迁移期保留，管理员 Cookie）
   ├── /thumbnail               → 旧 307 兼容跳转
   ├── /i/{id}                  → 无扩展名统一入口 → 302 到 /i/{id}.{ext}（no-store）
   ├── /i/{id}.{ext}            → 带后缀格式输出（webp/png/jpg/jpeg/gif，immutable 缓存）
@@ -43,11 +43,9 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 
 ## 鉴权
 
-- 启动时从 `UPLOAD_TOKEN_FILE`（非空优先）或 `UPLOAD_TOKEN` 读取 token；trim 后缺失、空白或包含非可打印 ASCII 字符时 stderr 报错并以退出码 1 终止。
-- token 包装为 `TokenConfig`，通过 `AddExtensionLayer` 注入请求扩展。
-- `UploadAuth` 实现 `FromRequest`，仅接受 `Authorization: Bearer <token>`，使用手写常量时间比较；失败统一返回 `401` 并带 `WWW-Authenticate: Bearer`。该类型保留供 Bearer 兼容路径和既有测试使用。
-- `ApiAuth` 实现双鉴权：请求存在 `Authorization` 头时只校验 Bearer token（不回退 Cookie）；否则校验 `img_server_session` Cookie 会话，必须是已改密会话且非安全方法带正确 `X-CSRF-Token`。Bearer token 路径行为与之前一致。
-- 新 `/api/v2/*` 与旧 `/api/*` 管理接口统一按 `ApiAuth` 保护（含临时解析接口 `GET /api/v2/images/resolve`）；Bearer 分支先按常量时间比较静态 `UPLOAD_TOKEN`，不匹配时查询 API Key 存储，接受未过期、未撤销的有效 Key；`AdminSession` 仅接受管理员会话 Cookie（拒绝 `Authorization` 头与 `must_change_password=true`，非安全方法校验 CSRF），用于 `/api/v2/api-keys*`。`/upload`、`/thumbnail` 仅为旧兼容别名（其中 `/thumbnail` 返回 `307` 到 `/api/thumbnail`）。
+- 启动不再读取或校验任何静态上传 token 或 token 环境变量。
+- `ApiAuth` 用于新 v2 业务接口（`/api/v2/images*`、v2 缩略图、临时解析接口）：请求存在 `Authorization` 头时只接受 `Bearer <API Key>`，通过 `ApiKeyStore::authenticate` 接受未过期且未撤销的有效 Key，不匹配或格式错误返回 `401` 并带 `WWW-Authenticate: Bearer`，不回退 Cookie；否则校验 `img_server_session` Cookie 会话，必须是已改密会话且非安全方法带正确 `X-CSRF-Token`。
+- 旧保护接口（`POST /api/upload`、`/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...`）与 API Key 管理接口（`/api/v2/api-keys*`）统一使用 `AdminSession`：仅接受管理员会话 Cookie（拒绝任何 `Authorization` 头与 `must_change_password=true`，非安全方法校验 CSRF）；因此 API Key 不能访问旧接口或管理 Key。
 - `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 不挂鉴权；`/healthz`、`/readyz` 响应 `Cache-Control: no-store`。
 
 ## 上传流程与资源限制
@@ -77,12 +75,12 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 - JSON 保存 `keys` 数组：`id`（32 位 hex）、`name`（trim 后 1–64 字符）、`prefix`（`ris_` + 前 8 位 hex）、`key_hash`（完整明文 Key 的 SHA-256 hex）、`created_at`、`expires_at`（可空）、`last_used_at`（可空）、`revoked_at`（可空）。
 - 创建时生成 `ris_` + 32 字节随机数 64 位 hex（共 68 字符），明文仅在创建响应返回一次；列表/错误/日志均不输出完整 Key 或哈希。
 - 有效期支持 `90`/`180`/`360` 天、`null` 永不过期、自定义 `1..=3650` 天；`expires_at = created_at + days * 86400`。状态动态计算：已撤销优先，其次 `expires_at <= now` 为过期，否则有效。
-- 成功 Bearer 鉴权后更新 `last_used_at`，每个 Key 最多每 60 秒持久化一次；写失败只记录 stderr，不阻断当前请求；无效/过期/撤销 Key 不更新使用时间。
+- 成功 Bearer 鉴权后更新 `last_used_at`，每个 Key 最多每 60 秒持久化一次；写失败只记录 stderr，不阻断当前请求；无效/过期/撤销 Key 不更新使用时间。API Key 仅用于 v2 业务接口，访问旧接口、API Key 管理或会话接口不生效。
 - 管理面板位于 Web 管理界面「API Keys」，展示名称、前缀、创建时间、过期时间、最近使用时间、状态，支持创建（含一次清明文显示/复制）、撤销与删除。
 
 ## 缩略图与带后缀图片输出
 
-- 缩略图：新 `GET /api/v2/images/{id}/thumbnail` 按 ID 查路径，旧 `GET /api/thumbnail?path=...` 按路径查，均需要 `ApiAuth`，拒绝符号链接/祖先符号链接/非法组件/非图片。首次访问在 `spawn_blocking` 中解码原图，等比缩放至最长边 480px，透明图合成白底后以 JPEG 质量 75 编码，原子写入 `data/thumbnails/<relative>.jpg`；后续访问按缓存大于等于源修改时间判断复用，源更新后重建。响应带 `private, no-store`；旧 `/thumbnail?path=...` 返回 `307` 到 `/api/thumbnail`。
+- 缩略图：新 `GET /api/v2/images/{id}/thumbnail` 按 ID 查路径并使用 `ApiAuth`（API Key 或会话 Cookie）；旧 `GET /api/thumbnail?path=...` 按路径查且仅接受管理员会话 Cookie（API Key/Bearer 返回 `401`）；均拒绝符号链接/祖先符号链接/非法组件/非图片。首次访问在 `spawn_blocking` 中解码原图，等比缩放至最长边 480px，透明图合成白底后以 JPEG 质量 75 编码，原子写入 `data/thumbnails/<relative>.jpg`；后续访问按缓存大于等于源修改时间判断复用，源更新后重建。响应带 `private, no-store`；旧 `/thumbnail?path=...` 返回 `307` 到 `/api/thumbnail`。
 - 无后缀重定向与带后缀输出：`GET /i/{id}` 查记录并确认原文件存在后，按 MIME 与 `Accept` 返回 `302 Found`：PNG/JPEG 在有显式 `image/webp`（q>0）时跳 `.webp`，否则跳 `.png`/`.jpg`；已有 WebP 跳 `.webp`；GIF 跳 `.gif`。响应只带 `Location`、`Cache-Control: no-store`、`nosniff`，无 `Vary`、无 body。
 - `GET /i/{id}.{ext}` 仅接受 `webp`/`png`/`jpg`/`jpeg`/`gif`：`.webp` 对 PNG/JPEG 源图在 `spawn_blocking` 中解码并以 libwebp 有损质量 80 编码（RGBA 源保留透明通道），原子写入 `data/webp/<relative>.webp` 后返回 `image/webp`，转换/缓存失败回退原图与原 MIME；已有 WebP 原样返回；GIF 等不可转换格式返回 `406`。`.png`/`.jpg`/`.jpeg`/`.gif` 仅在源 MIME 匹配时返回原图字节与对应 `Content-Type`，否则 `404`。所有成功响应带 `Content-Length`、`Cache-Control: public, max-age=31536000, immutable`、`nosniff`，不带 `Vary`。
 - 旧 `GET /uploads/*path` 迁移期保留但降级为固定返回原图字节，不做 WebP 转换、不发 `Vary: Accept`。
@@ -114,7 +112,7 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 ## 健康检查与可观测性
 
 - `/healthz` 返回 `{"status":"ok"}`，`/readyz` 返回 `{"status":"ready"}`，Compose healthcheck 使用 `/readyz`。
-- 日志使用 `env_logger`/stderr；上传失败错误只记录路径与错误原因，不记录 token。
+- 日志使用 `env_logger`/stderr；上传失败错误只记录路径与错误原因，不记录 API Key、Key 哈希、会话 ID 或 CSRF。
 - 接口缓存分类：`/api/*`（含 `/api/v2/*`、`/api/v2/api-keys*`）为禁止共享缓存的动态/受保护 API（`private, no-store`）；`/i/{id}` 为不缓存的 `302` 重定向（`no-store`，无 `Vary`），`/i/{id}.{ext}` 为可 CDN 按 URL 缓存的公开图片（`immutable`，无 `Vary`）；旧 `/uploads/*path` 迁移期固定返回原图；`/healthz`、`/readyz` 为 `no-store` 运维探活；`/` 与 `/assets/*` 为源站 `no-cache` 的 Web 静态资源。CDN 配置规范见 `docs/cdn.md`；使用 CDN 时源站 Nginx/OpenResty 反代必须关闭 `proxy_cache`，只保留 CDN 单层缓存。
 - 尚未实现 Prometheus `/metrics`、结构化 JSON 日志、请求 ID；这些作为后续可观测性改进项。
 
@@ -129,6 +127,6 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 ## 已知取舍
 
 - 单实例本地文件存储，无分布式共享存储；上传目录备份直接针对宿主机 bind mount 目录操作。
-- 未实现 per-IP 速率限制、磁盘配额、token 轮换；生产通过 TLS 反向代理补充限流和配额。
+- 未实现 per-IP 速率限制、磁盘配额、API Key 自动轮换；生产通过 TLS 反向代理补充限流和配额。
 - 管理界面未实现批量删除或图片编辑。SQLite 只存元数据，原图仍以文件系统为准；缩略图和 WebP 缓存随对应原图删除，但未实现容量上限/LRU 清理；重建索引可在停机后删除 `images.db` 由启动对账重新生成。
 - 并发上传许可在完整处理（含解码与落盘）期间持有，防止大请求同时进入内存；峰值内存受 body 上限 × 并发数约束。

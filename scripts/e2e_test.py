@@ -2,10 +2,11 @@
 """End-to-end tests for rust-img-server using a real process and HTTP requests.
 
 Covers health checks, embedded web UI/static assets, account login/forced password
-change/session/CSRF/logout flows, Bearer UPLOAD_TOKEN compatibility, legacy and v2
-upload/list/delete behavior, SQLite pagination/search, server-side thumbnails,
-extensionless /i/{id} redirects to cached suffixed URLs, persistence across
-restart, login rate limiting and fail-fast startup on a corrupted auth state file.
+change/session/CSRF/logout flows, API Key authentication, legacy cookie-session
+compatibility, legacy and v2 upload/list/delete behavior, SQLite pagination/search,
+server-side thumbnails, extensionless /i/{id} redirects to cached suffixed URLs,
+persistence across restart, login rate limiting, temporary legacy path resolution
+and fail-fast startup on a corrupted auth state file.
 """
 
 import argparse
@@ -26,7 +27,6 @@ from urllib.parse import quote
 
 HOST = "127.0.0.1"
 PORT = 3000
-UPLOAD_TOKEN = "e2e-secret"
 LEGACY_ALIAS_PATH = "img/2021/06/16/20210616171819.image"
 CHECK_COUNT = 0
 
@@ -125,9 +125,7 @@ class Server:
         self.log_path = self.workdir / "server.log"
         self.log_file = open(self.log_path, "wb")
         env = os.environ.copy()
-        env["UPLOAD_TOKEN"] = UPLOAD_TOKEN
         env["RUST_IMG_SERVER_AUTH_FILE"] = str(self.auth_file)
-        env.pop("UPLOAD_TOKEN_FILE", None)
         env.pop("RUST_IMG_SERVER_COOKIE_SECURE", None)
         self.proc = subprocess.Popen(
             [str(self.binary)],
@@ -173,11 +171,10 @@ class Server:
         self.log_file.close()
 
 
-def create_upload(client, token=None, cookie_csrf=None):
+def create_upload(client, cookie_csrf=None):
     body = {"base64_img": "data:image/png;base64,iVBORw0KGgo="}
-    auth = f"Bearer {token}" if token else None
     return client.request(
-        "POST", "/upload", body, auth=auth, csrf=cookie_csrf
+        "POST", "/upload", body, csrf=cookie_csrf
     )
 
 
@@ -196,14 +193,14 @@ def make_png(width, height):
     )
 
 
-def upload_png(client, width, height):
+def upload_png(client, width, height, api_key):
     raw = make_png(width, height)
     response = client.request(
         "POST",
         "/api/v2/images",
         raw,
         headers={"Content-Type": "image/png"},
-        auth=f"Bearer {UPLOAD_TOKEN}",
+        auth=f"Bearer {api_key}",
     )
     expect_status(response, 201, f"v2 upload {width}x{height} png")
     expect(
@@ -254,7 +251,6 @@ def check_static_and_health():
     html = response.body.decode("utf-8")
     expect("id=\"login-form\"" in html, "index contains login form")
     expect("id=\"password-form\"" in html, "index contains password form")
-    expect("UPLOAD_TOKEN" not in html, "index must not ask for static token")
     expect("/assets/app.js?v=" in html, "index cache-busts app.js")
     expect("/assets/app.css?v=" in html, "index cache-busts app.css")
     expect(
@@ -273,7 +269,6 @@ def check_static_and_health():
     expect("/api/session" in js, "app.js references session API")
     expect("X-CSRF-Token" in js, "app.js sends CSRF header")
     expect("sessionStorage" not in js, "app.js must not store token in sessionStorage")
-    expect("UPLOAD_TOKEN" not in js, "app.js must not reference static token")
     expect("/api/v2/images" in js, "app.js uses v2 image API")
     expect("thumbnail_url" in js, "app.js uses thumbnail_url")
     expect("/i/" in js, "app.js builds extensionless /i urls")
@@ -342,6 +337,19 @@ def check_unauthenticated_api():
         response.header("Cache-Control") == "private, no-store",
         "v2 API error is private no-store",
     )
+    for uri in [
+        "/api/images",
+        "/api/v2/images?page=1&page_size=24",
+        "/api/v2/images/resolve?path=img%2Fmissing.png",
+    ]:
+        response = client.request(
+            "GET", uri, auth="Bearer legacy-static-token"
+        )
+        expect_status(response, 401, f"static token rejected on {uri}")
+        expect(
+            response.header("WWW-Authenticate") == "Bearer",
+            f"static token rejection advertises Bearer on {uri}",
+        )
     response = client.request("GET", "/api/v2/images/0123456789abcdef0123456789abcdef/thumbnail")
     expect_status(response, 401, "unauthenticated v2 thumbnail")
     response = client.request(
@@ -460,30 +468,40 @@ def check_login_and_forced_change():
     return client, new_csrf
 
 
-def check_bearer_compatibility_and_images(client, csrf):
-    bearer_client = Client()
-    response = create_upload(bearer_client, token=UPLOAD_TOKEN)
-    expect_status(response, 200, "Bearer upload while account must-change/changed")
+def check_legacy_cookie_compatibility_and_images(client, csrf):
+    # 旧上传接口不再接受静态 token 或 API Key Bearer，只允许管理员会话 Cookie
+    anonymous = Client()
+    response = create_upload(anonymous)
+    expect_status(response, 401, "legacy upload requires authentication")
+
+    response = anonymous.request(
+        "POST",
+        "/upload",
+        {"base64_img": "data:image/png;base64,iVBORw0KGgo="},
+        auth="Bearer legacy-static-token",
+    )
+    expect_status(response, 401, "legacy upload rejects non-API-key Bearer")
+
+    response = create_upload(client, cookie_csrf=csrf)
+    expect_status(response, 200, "cookie upload with CSRF succeeds")
     uri1 = response.json()["uri"]
     rel1 = uri1[len("/uploads/"):]
 
-    response = bearer_client.request("GET", uri1)
-    expect_status(response, 200, "read uploaded image")
+    response = client.request("GET", uri1)
+    expect_status(response, 200, "read legacy uploaded image")
     expect(response.header("Content-Type") == "image/png", "image content type")
     expect(response.header("X-Content-Type-Options") == "nosniff", "image nosniff")
 
-    response = bearer_client.request(
-        "GET", "/api/images", auth=f"Bearer {UPLOAD_TOKEN}"
-    )
-    expect_status(response, 200, "Bearer image list")
+    response = client.request("GET", "/api/images")
+    expect_status(response, 200, "Cookie session image list")
     items = response.json()["items"]
     paths = [item["path"] for item in items]
-    expect(rel1 in paths, "uploaded image listed via Bearer")
+    expect(rel1 in paths, "uploaded image listed via session")
     legacy_item = next(item for item in items if item["path"] == rel1)
     legacy_id = legacy_item.get("id", "")
     expect(bool(legacy_id), "legacy list exposes id mapping")
     expect(legacy_item.get("url") == f"/i/{legacy_id}", "legacy list exposes /i url")
-    response = bearer_client.request("GET", f"/i/{legacy_id}")
+    response = client.request("GET", f"/i/{legacy_id}")
     expect_status(response, 302, "legacy default /i redirects to .png")
     expect(
         response.header("Location") == f"/i/{legacy_id}.png",
@@ -491,7 +509,7 @@ def check_bearer_compatibility_and_images(client, csrf):
     )
     expect(response.header("Cache-Control") == "no-store", "/i redirect no-store")
     expect(response.header("Vary") == "", "/i redirect has no Vary")
-    response = bearer_client.request("GET", f"/i/{legacy_id}.png")
+    response = client.request("GET", f"/i/{legacy_id}.png")
     expect_status(response, 200, "legacy upload accessible via /i/{id}.png")
     expect(response.header("Content-Type") == "image/png", "/i legacy content type")
     expect(
@@ -499,7 +517,7 @@ def check_bearer_compatibility_and_images(client, csrf):
         "/i png cache headers",
     )
     expect(response.header("Vary") == "", "/i png has no Vary")
-    response = bearer_client.request(
+    response = client.request(
         "GET", f"/i/{legacy_id}", headers={"Accept": "image/webp"}
     )
     expect_status(response, 302, "legacy /i with Accept webp redirects")
@@ -507,14 +525,14 @@ def check_bearer_compatibility_and_images(client, csrf):
         response.header("Location") == f"/i/{legacy_id}.webp",
         "/i legacy webp redirect target",
     )
-    response = bearer_client.request("GET", f"/i/{legacy_id}.webp")
+    response = client.request("GET", f"/i/{legacy_id}.webp")
     expect_status(response, 200, "legacy undecodable png webp falls back")
     expect(
         response.header("Content-Type") == "image/png",
         "legacy webp fallback keeps original MIME",
     )
     expect(response.header("Vary") == "", "/i webp fallback has no Vary")
-    response = bearer_client.request(
+    response = client.request(
         "GET", uri1, headers={"Accept": "image/webp"}
     )
     expect_status(response, 200, "legacy /uploads ignores Accept webp")
@@ -524,29 +542,21 @@ def check_bearer_compatibility_and_images(client, csrf):
     )
     expect(response.header("Vary") == "", "legacy /uploads has no Vary Accept")
 
-    response = bearer_client.request(
+    response = client.request(
         "POST",
         "/upload",
         {"base64_img": "data:image/bmp;base64,AAAA"},
-        auth=f"Bearer {UPLOAD_TOKEN}",
+        csrf=csrf,
     )
     expect_status(response, 400, "unsupported image type rejected")
 
-    response = bearer_client.request("GET", "/uploads/%2e%2e/Cargo.toml")
+    response = client.request("GET", "/uploads/%2e%2e/Cargo.toml")
     expect_status(response, 404, "encoded traversal rejected")
 
-    response = client.request("GET", "/api/images")
-    expect_status(response, 200, "Cookie session image list")
-    paths = [item["path"] for item in response.json()["items"]]
-    expect(rel1 in paths, "uploaded image listed via session")
-
-    response = client.request(
-        "POST",
-        "/api/images",
-    )
+    response = client.request("POST", "/api/images")
     expect_status(response, 405, "wrong method on images route")
 
-    # Cookie upload requires CSRF
+    # Cookie upload/delete require CSRF
     response = client.request(
         "POST",
         "/upload",
@@ -554,74 +564,42 @@ def check_bearer_compatibility_and_images(client, csrf):
     )
     expect_status(response, 403, "cookie upload without CSRF rejected")
 
-    response = client.request(
-        "POST",
-        "/upload",
-        {"base64_img": "data:image/png;base64,iVBORw0KGgo="},
-        csrf=csrf,
-    )
+    response = create_upload(client, cookie_csrf=csrf)
     expect_status(response, 200, "cookie upload with CSRF succeeds")
     uri2 = response.json()["uri"]
     rel2 = uri2[len("/uploads/"):]
 
-    # Cookie delete requires CSRF
     response = client.request("DELETE", f"/api/images/{rel1}")
     expect_status(response, 403, "cookie delete without CSRF rejected")
-    expect(bearer_client.request("GET", uri1).status == 200, "file kept after CSRF failure")
+    expect(client.request("GET", uri1).status == 200, "file kept after CSRF failure")
 
-    response = client.request(
-        "DELETE", f"/api/images/{rel1}", csrf=csrf
-    )
+    response = client.request("DELETE", f"/api/images/{rel1}", csrf=csrf)
     expect_status(response, 204, "cookie delete with CSRF succeeds")
-    expect_status(bearer_client.request("GET", uri1), 404, "deleted image gone")
-
-    # Bearer token still works after password is set (upload + delete a temp file)
-    response = bearer_client.request(
-        "POST",
-        "/upload",
-        {"base64_img": "data:image/png;base64,iVBORw0KGgo="},
-        auth=f"Bearer {UPLOAD_TOKEN}",
-    )
-    expect_status(response, 200, "Bearer upload after password set")
-    rel3 = response.json()["uri"][len("/uploads/"):]
-    response = bearer_client.request(
-        "DELETE", f"/api/images/{rel3}", auth=f"Bearer {UPLOAD_TOKEN}"
-    )
-    expect_status(response, 204, "Bearer delete after password set")
-
-    # Keep uri2 for persistence check after restart
-    response = bearer_client.request(
-        "GET", "/api/images", auth="Bearer wrong-token", cookie_override=None
-    )
-    expect_status(response, 401, "wrong Bearer token rejected")
+    expect_status(client.request("GET", uri1), 404, "deleted image gone")
 
     response = client.request(
         "GET", "/api/images", auth="Bearer wrong-token"
     )
     expect_status(response, 401, "Authorization header does not fall back to session")
 
-    response = client.request(
-        "GET", "/api/images", auth=f"Bearer {UPLOAD_TOKEN}"
-    )
-    expect_status(response, 200, "Bearer list still works with session cookie")
-
+    # 保留 uri2 供重启持久化检查
     return rel2
 
 
-def check_pagination_thumbnails_and_webp():
+def check_pagination_thumbnails_and_webp(api_key):
     client = Client()
     response = login(client, "admin", "newpass123")
     expect_status(response, 200, "login for pagination checks")
     csrf = response.json()["csrf_token"]
     bearer = Client()
 
-    uploaded = [upload_png(bearer, 2, 2) for _ in range(25)]
-    large_id, large_url, large_path, large_raw = upload_png(bearer, 600, 400)
+    uploaded = [upload_png(bearer, 2, 2, api_key) for _ in range(25)]
+    large_id, large_url, large_path, large_raw = upload_png(bearer, 600, 400, api_key)
 
     response = bearer.request(
         "GET",
         "/api/v2/images?page=1&page_size=24",
-        auth=f"Bearer {UPLOAD_TOKEN}",
+        auth=f"Bearer {api_key}",
     )
     expect_status(response, 200, "paged v2 image list")
     expect(
@@ -661,7 +639,7 @@ def check_pagination_thumbnails_and_webp():
     response = bearer.request(
         "GET",
         "/api/v2/images?page=2&page_size=24",
-        auth=f"Bearer {UPLOAD_TOKEN}",
+        auth=f"Bearer {api_key}",
     )
     expect_status(response, 200, "second v2 image page")
     second = response.json()
@@ -677,7 +655,7 @@ def check_pagination_thumbnails_and_webp():
     response = bearer.request(
         "GET",
         "/api/v2/images?page=1&page_size=1000",
-        auth=f"Bearer {UPLOAD_TOKEN}",
+        auth=f"Bearer {api_key}",
     )
     expect_status(response, 200, "v2 page size clamped")
     expect(response.json()["page_size"] == 100, "v2 page size upper bound is 100")
@@ -685,7 +663,7 @@ def check_pagination_thumbnails_and_webp():
     response = bearer.request(
         "GET",
         f"/api/v2/images?page=1&page_size=24&q={quote(large_id, safe='')}",
-        auth=f"Bearer {UPLOAD_TOKEN}",
+        auth=f"Bearer {api_key}",
     )
     expect_status(response, 200, "v2 search by id")
     searched = response.json()
@@ -695,7 +673,7 @@ def check_pagination_thumbnails_and_webp():
     response = bearer.request(
         "GET",
         f"/api/v2/images?page=1&page_size=24&q={quote(large_path, safe='')}",
-        auth=f"Bearer {UPLOAD_TOKEN}",
+        auth=f"Bearer {api_key}",
     )
     expect_status(response, 200, "v2 search by path")
     searched_path = response.json()
@@ -706,7 +684,7 @@ def check_pagination_thumbnails_and_webp():
     response = bearer.request(
         "GET",
         "/api/v2/images?page=1&page_size=24&q=no-such-image-xyz",
-        auth=f"Bearer {UPLOAD_TOKEN}",
+        auth=f"Bearer {api_key}",
     )
     expect_status(response, 200, "empty v2 search result")
     expect(response.json()["total"] == 0, "v2 search without match returns zero")
@@ -721,7 +699,7 @@ def check_pagination_thumbnails_and_webp():
         "v2 thumbnail auth error is private no-store",
     )
     response = bearer.request(
-        "GET", large_thumb, auth=f"Bearer {UPLOAD_TOKEN}"
+        "GET", large_thumb, auth=f"Bearer {api_key}"
     )
     expect_status(response, 200, "v2 thumbnail generated via bearer")
     expect(
@@ -737,10 +715,12 @@ def check_pagination_thumbnails_and_webp():
     expect_status(response, 200, "v2 thumbnail served via session cookie")
 
     large_thumb_legacy = f"/api/thumbnail?path={quote(large_path, safe='')}"
+    response = client.request("GET", large_thumb_legacy)
+    expect_status(response, 200, "legacy path thumbnail still works with cookie")
     response = bearer.request(
-        "GET", large_thumb_legacy, auth=f"Bearer {UPLOAD_TOKEN}"
+        "GET", large_thumb_legacy, auth=f"Bearer {api_key}"
     )
-    expect_status(response, 200, "legacy path thumbnail still works")
+    expect_status(response, 401, "legacy thumbnail rejects API key Bearer")
     response = bearer.request(
         "GET", f"/thumbnail?path={quote(large_path, safe='')}"
     )
@@ -750,7 +730,7 @@ def check_pagination_thumbnails_and_webp():
         "legacy thumbnail redirect target",
     )
     response = bearer.request(
-        "GET", f"/thumbnails/{large_path}", auth=f"Bearer {UPLOAD_TOKEN}"
+        "GET", f"/thumbnails/{large_path}", auth=f"Bearer {api_key}"
     )
     expect_status(response, 404, "removed plural thumbnail route is 404")
 
@@ -854,17 +834,17 @@ def check_pagination_thumbnails_and_webp():
     removed_id, removed_url, removed_path, _ = uploaded[0]
     removed_thumb = f"/api/v2/images/{removed_id}/thumbnail"
     response = bearer.request(
-        "GET", removed_thumb, auth=f"Bearer {UPLOAD_TOKEN}"
+        "GET", removed_thumb, auth=f"Bearer {api_key}"
     )
     expect_status(response, 200, "v2 thumbnail before delete")
     response = bearer.request(
         "DELETE",
         f"/api/v2/images/{removed_id}",
-        auth=f"Bearer {UPLOAD_TOKEN}",
+        auth=f"Bearer {api_key}",
     )
     expect_status(response, 204, "delete v2 image")
     response = bearer.request(
-        "GET", removed_thumb, auth=f"Bearer {UPLOAD_TOKEN}"
+        "GET", removed_thumb, auth=f"Bearer {api_key}"
     )
     expect_status(response, 404, "deleted v2 image thumbnail gone")
     response = client.request("GET", removed_url)
@@ -911,9 +891,9 @@ def check_api_key_management():
 
     bearer = Client()
     response = bearer.request(
-        "GET", "/api/v2/api-keys", auth=f"Bearer {UPLOAD_TOKEN}"
+        "GET", "/api/v2/api-keys", auth="Bearer legacy-static-token"
     )
-    expect_status(response, 401, "static Bearer token cannot manage API keys")
+    expect_status(response, 401, "non-API-key Bearer cannot manage API keys")
 
     response = client.request("GET", "/api/v2/api-keys")
     expect_status(response, 200, "list API keys")
@@ -980,6 +960,24 @@ def check_api_key_management():
         "DELETE", f"/api/v2/images/{uploaded_id}", auth=f"Bearer {key}"
     )
     expect_status(response, 204, "API key can delete v2 image")
+
+    response = key_client.request(
+        "GET", "/api/v2/api-keys", auth=f"Bearer {key}"
+    )
+    expect_status(response, 401, "API key cannot manage API keys")
+    for method, path, body in [
+        ("GET", "/api/images", None),
+        ("DELETE", "/api/images/missing.png", None),
+        ("GET", "/api/thumbnail?path=missing.png", None),
+        ("POST", "/api/upload", {"base64_img": "data:image/png;base64,AAAA"}),
+        ("POST", "/upload", {"base64_img": "data:image/png;base64,AAAA"}),
+    ]:
+        response = key_client.request(method, path, body, auth=f"Bearer {key}")
+        expect_status(response, 401, f"API key rejected on legacy {method} {path}")
+        expect(
+            response.header("WWW-Authenticate") == "Bearer",
+            f"legacy API key rejection advertises Bearer for {path}",
+        )
 
     response = client.request("GET", "/api/v2/api-keys")
     updated = next(i for i in response.json()["items"] if i["id"] == key_id)
@@ -1104,7 +1102,7 @@ def check_legacy_path_resolver(workdir, image_id, image_path, api_key):
         "legacy resolver wrong token is private no-store",
     )
 
-    response = client.request("GET", canonical_query, auth=f"Bearer {UPLOAD_TOKEN}")
+    response = client.request("GET", canonical_query, auth=f"Bearer {api_key}")
     expect_status(response, 200, "legacy resolver resolves canonical path")
     expect(
         response.header("Cache-Control") == "private, no-store",
@@ -1135,7 +1133,7 @@ def check_legacy_path_resolver(workdir, image_id, image_path, api_key):
         response = client.request(
             "GET",
             f"/api/v2/images/resolve?path={quote(raw_path, safe='')}",
-            auth=f"Bearer {UPLOAD_TOKEN}",
+            auth=f"Bearer {api_key}",
         )
         expect_status(response, 200, f"legacy resolver accepts {raw_path}")
         expect(response.json()["id"] == image_id, f"legacy resolver normalized {raw_path}")
@@ -1200,7 +1198,7 @@ def check_legacy_path_resolver(workdir, image_id, image_path, api_key):
     expect_status(response, 404, "alias lookup fails without matching image")
 
     temp_client = Client()
-    temp_id, _, _, _ = upload_png(temp_client, 2, 2)
+    temp_id, _, _, _ = upload_png(temp_client, 2, 2, api_key)
     deleted_alias = "img/legacy-delete.image"
     with sqlite3.connect(str(db_path), timeout=5) as conn:
         conn.execute(
@@ -1210,15 +1208,15 @@ def check_legacy_path_resolver(workdir, image_id, image_path, api_key):
         conn.commit()
     deleted_query = f"/api/v2/images/resolve?path={quote(deleted_alias, safe='')}"
     response = temp_client.request(
-        "GET", deleted_query, auth=f"Bearer {UPLOAD_TOKEN}"
+        "GET", deleted_query, auth=f"Bearer {api_key}"
     )
     expect_status(response, 200, "alias resolves before image delete")
     response = temp_client.request(
-        "DELETE", f"/api/v2/images/{temp_id}", auth=f"Bearer {UPLOAD_TOKEN}"
+        "DELETE", f"/api/v2/images/{temp_id}", auth=f"Bearer {api_key}"
     )
     expect_status(response, 204, "delete image for alias cleanup check")
     response = temp_client.request(
-        "GET", deleted_query, auth=f"Bearer {UPLOAD_TOKEN}"
+        "GET", deleted_query, auth=f"Bearer {api_key}"
     )
     expect_status(response, 404, "alias lookup fails after image delete")
 
@@ -1380,6 +1378,17 @@ def check_restart_persistence(
             auth=f"Bearer {persisted_api_key}",
         )
         expect_status(response, 200, "API key authenticates legacy resolver after restart")
+        response = key_client.request(
+            "GET", "/api/images", auth=f"Bearer {persisted_api_key}"
+        )
+        expect_status(response, 401, "API key still rejected on legacy list after restart")
+        response = key_client.request(
+            "POST",
+            "/upload",
+            {"base64_img": "data:image/png;base64,iVBORw0KGgo="},
+            auth=f"Bearer {persisted_api_key}",
+        )
+        expect_status(response, 401, "API key still rejected on legacy upload after restart")
     finally:
         server.stop()
 
@@ -1390,7 +1399,6 @@ def check_corrupt_state_fails_fast(binary):
         auth_file = workdir / "data" / "auth.json"
         auth_file.write_text("{not-json", encoding="utf-8")
         env = os.environ.copy()
-        env["UPLOAD_TOKEN"] = UPLOAD_TOKEN
         env["RUST_IMG_SERVER_AUTH_FILE"] = str(auth_file)
         result = subprocess.run(
             [str(binary)],
@@ -1444,10 +1452,12 @@ def main():
             check_static_and_health()
             check_unauthenticated_api()
             client, csrf = check_login_and_forced_change()
-            retained_rel = check_bearer_compatibility_and_images(client, csrf)
+            retained_rel = check_legacy_cookie_compatibility_and_images(client, csrf)
             check_login_after_password_change_and_logout()
-            _session, persisted_id, persisted_path = check_pagination_thumbnails_and_webp()
             persisted_api_key_id, persisted_api_key = check_api_key_management()
+            _session, persisted_id, persisted_path = check_pagination_thumbnails_and_webp(
+                persisted_api_key
+            )
             check_legacy_path_resolver(
                 workdir, persisted_id, persisted_path, persisted_api_key
             )

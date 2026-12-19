@@ -10,8 +10,6 @@ services:
       # 默认只绑定本机；公网访问请在前面放 TLS 反向代理。
       - "${RUST_IMG_SERVER_BIND_ADDR:-127.0.0.1}:${RUST_IMG_SERVER_PORT:-3000}:3000"
     environment:
-      UPLOAD_TOKEN: "${UPLOAD_TOKEN:-}"
-      UPLOAD_TOKEN_FILE: "${UPLOAD_TOKEN_FILE:-}"
       RUST_IMG_SERVER_AUTH_FILE: "${RUST_IMG_SERVER_AUTH_FILE:-/opt/work/data/auth.json}"
       RUST_IMG_SERVER_COOKIE_SECURE: "${RUST_IMG_SERVER_COOKIE_SECURE:-false}"
     volumes:

@@ -27,7 +27,7 @@
 3. `cargo test --bin img-server`
 4. `cargo build --release --locked`
 5. 二进制冒烟测试
-6. `e2e`：真实启动二进制并跑 `scripts/e2e_test.py --build`（健康检查、静态界面、账号登录/强制改密/会话/CSRF/登出、Bearer token 兼容、上传/读取/删除、重启持久化、登录失败限流、损坏状态启动失败）
+6. `e2e`：真实启动二进制并跑 `scripts/e2e_test.py --build`（健康检查、静态界面、账号登录/强制改密/会话/CSRF/登出、API Key 鉴权与旧接口 Cookie-only 限制、上传/读取/删除、重启持久化、登录失败限流、损坏状态启动失败）
 7. `docker-build-amd64` / `docker-build-arm64` 并行：校验 compose 配置，分别构建 amd64 / arm64 镜像并在容器内冒烟 `/healthz`、`/readyz`、上传/读取与挂载目录属主；使用 buildx GHA 缓存复用工具链、依赖和运行时层，测试 job 使用 Cargo 缓存
 
 不需要为日常改动修改版本号。日常提交只运行 CI，不发布镜像；生产部署使用稳定版 tag 对应的固定版本镜像。

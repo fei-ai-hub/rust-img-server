@@ -66,61 +66,68 @@ jobs:
       - name: Smoke test
         run: |
           set -euo pipefail
-          UPLOAD_TOKEN=secret ./target/release/img-server &
+          repo_root="$PWD"
+          tmp_dir=$(mktemp -d)
+          cd "$tmp_dir"
+          "$repo_root/target/release/img-server" &
           server_pid=$!
-          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          trap 'kill "$server_pid" 2>/dev/null || true; rm -rf "$tmp_dir"' EXIT
 
-          # 等待服务就绪：读取不存在的文件应返回 404
+          base=http://127.0.0.1:3000
           code=000
           for _ in $(seq 1 30); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/uploads/nope.png || true)
-            [ "$code" = "404" ] && break
+            code=$(curl -s -o /dev/null -w '%{http_code}' "$base/readyz" || true)
+            [ "$code" = "200" ] && break
             sleep 0.5
           done
-          [ "$code" = "404" ] || { echo "server did not become ready (last code: $code)"; exit 1; }
+          [ "$code" = "200" ] || { echo "server did not become ready (last code: $code)"; exit 1; }
 
-          # 健康检查不要求鉴权
-          curl -fsS http://127.0.0.1:3000/healthz | grep -q '"status":"ok"'
-          curl -fsS http://127.0.0.1:3000/readyz | grep -q '"status":"ready"'
+          curl -fsS "$base/healthz" | grep -q '"status":"ok"'
+          curl -fsS "$base/readyz" | grep -q '"status":"ready"'
 
-          # 未带 token 的上传必须 401
-          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/upload \
-            -H 'content-type: application/json' -d '{"base64_img":"data:image/png;base64,iVBORw0KGgo="}')
+          # 无 token 访问受保护接口必须 401
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/upload"             -H 'content-type: application/json' -d '{"base64_img":"data:image/png;base64,AAAA"}')
           [ "$code" = "401" ] || { echo "expected 401, got $code"; exit 1; }
 
-          # 带 token 上传必须成功并返回可读取的 uri
-          response=$(curl -s -X POST http://127.0.0.1:3000/upload \
-            -H 'authorization: Bearer secret' \
-            -H 'content-type: application/json' \
-            -d '{"base64_img":"data:image/png;base64,iVBORw0KGgo="}')
-          uri=$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["uri"])')
-          [ -n "$uri" ] || { echo "upload returned no uri: $response"; exit 1; }
+          # 登录 -> 强制改密 -> 创建 API Key
+          login_json=$(curl -fsS -c cookies.txt -b cookies.txt -H 'content-type: application/json'             -d '{"username":"admin","password":""}' "$base/api/session")
+          csrf=$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["must_change_password"] is True; print(d["csrf_token"])' <<<"$login_json")
+          change_json=$(curl -fsS -c cookies.txt -b cookies.txt -H 'content-type: application/json'             -H "X-CSRF-Token: $csrf"             -d '{"current_password":"","new_password":"smoke-pass-123"}' "$base/api/session/password")
+          csrf=$(python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["must_change_password"] is False; print(d["csrf_token"])' <<<"$change_json")
+          key_json=$(curl -fsS -c cookies.txt -b cookies.txt -H 'content-type: application/json'             -H "X-CSRF-Token: $csrf"             -d '{"name":"smoke","expires_in_days":null}' "$base/api/v2/api-keys")
+          api_key=$(python3 -c 'import json,sys; key=json.load(sys.stdin)["key"]; assert key.startswith("ris_") and len(key)==68; print(key)' <<<"$key_json")
 
-          code=$(curl -s -D /tmp/img-headers -o /dev/null -w '%{http_code}' "http://127.0.0.1:3000$uri")
-          [ "$code" = "200" ] || { echo "expected 200 reading $uri, got $code"; exit 1; }
-          grep -qi '^content-type: image/png' /tmp/img-headers \
-            || { echo "missing image/png content-type for $uri"; cat /tmp/img-headers; exit 1; }
-          grep -qi '^x-content-type-options: nosniff' /tmp/img-headers \
-            || { echo "missing nosniff header for $uri"; cat /tmp/img-headers; exit 1; }
+          python3 -c 'import struct,zlib; w=h=2; raw=b"".join(bytes([0])+bytes([10,20,30,255])*w for _ in range(h)); ch=lambda t,d: struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)&0xffffffff); sig=bytes([137,80,78,71,13,10,26,10]); open("smoke.png","wb").write(sig+ch(b"IHDR",struct.pack(">IIBBBBB",w,h,8,6,0,0,0))+ch(b"IDAT",zlib.compress(raw))+ch(b"IEND",b""))'
 
-          # 不支持的图片类型必须 400，而不是 panic
-          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/upload \
-            -H 'authorization: Bearer secret' \
-            -H 'content-type: application/json' \
-            -d '{"base64_img":"data:image/bmp;base64,AAAA"}')
-          [ "$code" = "400" ] || { echo "expected 400, got $code"; exit 1; }
+          code=$(curl -s -D headers.txt -o response.json -w '%{http_code}' -X POST "$base/api/v2/images"             -H "Authorization: Bearer $api_key" -H 'Content-Type: image/png' --data-binary @smoke.png)
+          [ "$code" = "201" ] || { echo "expected 201 for v2 upload, got $code"; cat headers.txt; exit 1; }
+          grep -qi '^cache-control: private, no-store' headers.txt
+          read -r uploaded_id uploaded_path < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["url"]=="/i/"+d["id"]; assert d["content_type"]=="image/png"; print(d["id"], d["path"])' response.json)
+          code=$(curl -s -D headers.txt -o /dev/null -w '%{http_code}' "$base/uploads/$uploaded_path")
+          [ "$code" = "200" ] || { echo "expected 200 reading uploaded image, got $code"; exit 1; }
+          grep -qi '^content-type: image/png' headers.txt
+          grep -qi '^x-content-type-options: nosniff' headers.txt
 
-          # 路径穿越必须 404
-          code=$(curl -s --path-as-is -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/uploads/../Cargo.toml)
+          # API Key 可用于 v2、不可访问旧接口
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $api_key" "$base/api/v2/images?page=1&page_size=24")
+          [ "$code" = "200" ] || { echo "expected 200 v2 list, got $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $api_key" "$base/api/images")
+          [ "$code" = "401" ] || { echo "expected 401 legacy list with API key, got $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/api/upload"             -H "Authorization: Bearer $api_key" -H 'content-type: application/json'             -d '{"base64_img":"data:image/png;base64,AAAA"}')
+          [ "$code" = "401" ] || { echo "expected 401 legacy upload with API key, got $code"; exit 1; }
+          code=$(curl -s -o response.json -w '%{http_code}' -b cookies.txt "$base/api/images")
+          [ "$code" = "200" ] || { echo "expected 200 legacy list with session cookie, got $code"; exit 1; }
+
+          # 路径穿越必须 404；超过 7 MiB 的 v2 上传必须 413
+          code=$(curl -s --path-as-is -o /dev/null -w '%{http_code}' "$base/uploads/../Cargo.toml")
           [ "$code" = "404" ] || { echo "expected 404 for traversal, got $code"; exit 1; }
+          head -c $((7 * 1024 * 1024 + 1)) /dev/zero > oversized.png
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/api/v2/images"             -H "Authorization: Bearer $api_key" -H 'Content-Type: image/png' --data-binary @oversized.png)
+          [ "$code" = "413" ] || { echo "expected 413 for oversized v2 upload, got $code"; exit 1; }
 
-          # 超过 10 MiB 的请求体必须 413
-          python3 -c 'import json; print(json.dumps({"base64_img":"data:image/png;base64,"+"A"*(11*1024*1024)}))' > /tmp/oversized.json
-          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/upload \
-            -H 'authorization: Bearer secret' \
-            -H 'content-type: application/json' \
-            --data-binary @/tmp/oversized.json)
-          [ "$code" = "413" ] || { echo "expected 413 for oversized body, got $code"; exit 1; }
+          # 删除 v2 图片
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE             -H "Authorization: Bearer $api_key" "$base/api/v2/images/$uploaded_id")
+          [ "$code" = "204" ] || { echo "expected 204 deleting v2 image, got $code"; exit 1; }
 
           echo "smoke test passed"
 

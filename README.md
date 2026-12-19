@@ -4,7 +4,7 @@
 
 当前版本：`v1.10.0`。
 
-一个 Rust/axum 图片上传与读取服务（代码按职责拆分在 `src/` 模块中）：新上传接口 `POST /api/v2/images` 校验 token/会话后接收原始二进制图片并落盘；公开统一入口 `GET /i/{id}` 不带扩展名，按源图格式与 `Accept` 返回 `302` 重定向到可被 CDN 缓存的带后缀 URL（`/i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif`）；临时迁移接口 `GET /api/v2/images/resolve?path=...` 仅从 SQLite 把旧 `/uploads/*` 路径解析为新 `/i/{id}` 地址；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
+一个 Rust/axum 图片上传与读取服务（代码按职责拆分在 `src/` 模块中）：新上传接口 `POST /api/v2/images` 校验 API Key 或管理员会话后接收原始二进制图片并落盘；公开统一入口 `GET /i/{id}` 不带扩展名，按源图格式与 `Accept` 返回 `302` 重定向到可被 CDN 缓存的带后缀 URL（`/i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif`）；临时迁移接口 `GET /api/v2/images/resolve?path=...` 仅从 SQLite 把旧 `/uploads/*` 路径解析为新 `/i/{id}` 地址；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
 
 - 接口参考：[docs/api.md](docs/api.md)
 - CDN 与接口缓存分类：[docs/cdn.md](docs/cdn.md)
@@ -16,8 +16,6 @@
 
 | 变量 | 说明 | 默认值 |
 | --- | --- | --- |
-| `UPLOAD_TOKEN` | 接口 Bearer 鉴权 token，必填；仅允许可打印 ASCII，缺失/空白时启动失败 | 无 |
-| `UPLOAD_TOKEN_FILE` | 从文件读取接口 token；设置后优先于 `UPLOAD_TOKEN` | 无 |
 | `RUST_IMG_SERVER_AUTH_FILE` | 账号状态文件（保存 Argon2id 密码哈希），不能放在公开的 `uploads/` 下 | `data/auth.json` |
 | `RUST_IMG_SERVER_API_KEYS_FILE` | API Key 状态文件（保存 Key 哈希、过期/撤销/最近使用时间，权限 `0600`），不能放在公开的 `uploads/` 下 | `data/api_keys.json` |
 | `RUST_IMG_SERVER_COOKIE_SECURE` | 设为 `true` 时会话 Cookie 增加 `Secure`（HTTPS 反代场景）；直接 HTTP 保持 `false` | `false` |
@@ -31,7 +29,9 @@
 | `RUST_IMG_SERVER_MEM_LIMIT` | Compose 内存限制 | `1g` |
 | `RUST_IMG_SERVER_CPUS` | Compose CPU 限制 | `2.0` |
 
-新管理 API `POST /api/v2/images`、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 同时支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）；Bearer token 可以是静态 `UPLOAD_TOKEN`/`UPLOAD_TOKEN_FILE`，也可以是有效的可管理 API Key。临时迁移接口 `GET /api/v2/images/resolve?path=<旧路径或旧URL>` 沿用同一鉴权，只查 SQLite（`images.path` 与临时 `legacy_image_aliases` 表）返回新 `/i/{id}`/带后缀链接，不做磁盘兜底，迁移完成后与旧接口一起移除。API Key 管理接口 `/api/v2/api-keys*` 只接受管理员会话 Cookie 并校验 CSRF。旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结；`POST /upload` 为旧兼容别名，`GET /thumbnail?path=...` 以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
+启动不再需要配置上传 token 环境变量。API Key 在 Web 管理界面「API Keys」面板创建（格式 `ris_` + 64 位小写十六进制，明文只显示一次），用于 Bearer API 鉴权并保存于 `data/api_keys.json`（只存哈希）。
+
+新管理 API `POST /api/v2/images`、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 支持 `Authorization: Bearer <API Key>` 或 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）；无效、过期或已撤销 API Key 返回 `401` 并带 `WWW-Authenticate: Bearer`。临时迁移接口 `GET /api/v2/images/resolve?path=<旧路径或旧URL>` 沿用同一鉴权，只查 SQLite（`images.path` 与临时 `legacy_image_aliases` 表）返回新 `/i/{id}`/带后缀链接，不做磁盘兜底，迁移完成后与旧接口一起移除。API Key 管理接口 `/api/v2/api-keys*` 只接受管理员会话 Cookie 并校验 CSRF。旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结，**只接受管理员会话 Cookie**，带 `Authorization`/API Key 访问返回 `401`；`POST /upload` 为旧兼容别名，`GET /thumbnail?path=...` 以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。日志和响应中不会输出完整 API Key 或哈希。
 
 ### CDN 缓存分类
 
@@ -83,7 +83,6 @@ SQLite 索引默认位于 `data/images.db`，缩略图缓存位于 `data/thumbna
 cp .env.example .env
 chmod 600 .env
 # 编辑 .env：
-#   UPLOAD_TOKEN=<openssl rand -hex 32 生成的 token>
 #   RUST_IMG_SERVER_DATA_DIR=/srv/rust-img-server/uploads
 #   RUST_IMG_SERVER_STATE_DIR=/srv/rust-img-server/data
 
@@ -110,7 +109,7 @@ cargo clippy --bin img-server -- -D warnings
 cargo test --bin img-server
 cargo build --release
 
-# 端到端 HTTP 测试（真实启动进程，覆盖登录/强制改密/API 分类缓存头、上传/读取/删除、分页搜索、缩略图、无后缀重定向/带后缀缓存与 token 兼容）
+# 端到端 HTTP 测试（真实启动进程，覆盖登录/强制改密/API 分类缓存头、API Key 鉴权与旧接口 Cookie 限制、上传/读取/删除、分页搜索、缩略图、无后缀重定向/带后缀缓存）
 make test-e2e
 # 或构建后运行：
 python3 scripts/e2e_test.py --build
@@ -119,10 +118,10 @@ python3 scripts/e2e_test.py --build
 make check
 ```
 
-本地运行（需在仓库根目录，`uploads/` 相对当前目录生成）：
+本地运行（需在仓库根目录，`uploads/` 相对当前目录生成；启动无需 token 环境变量）：
 
 ```bash
-UPLOAD_TOKEN=secret cargo run --bin img-server
+cargo run --bin img-server
 ```
 
 本地构建镜像使用 `compose.dev.yaml` 覆盖文件（生产 `compose.yaml` 不含 `build:`）：

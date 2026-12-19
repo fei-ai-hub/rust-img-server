@@ -17,16 +17,13 @@ use std::path::PathBuf;
 
 use crate::api::{api_router, legacy_thumbnail_redirect};
 use crate::api_keys::{ApiKeyStore, API_KEYS_FILE_DEFAULT, API_KEYS_FILE_ENV};
-use crate::auth::{
-    load_token, AuthState, TokenConfig, AUTH_FILE_DEFAULT, AUTH_FILE_ENV, COOKIE_SECURE_ENV,
-};
+use crate::auth::{AuthState, AUTH_FILE_DEFAULT, AUTH_FILE_ENV, COOKIE_SECURE_ENV};
 use crate::http::{app_css, app_js, healthz, index_html, readyz};
 use crate::media::MediaStore;
 use crate::public_images::{serve_image, serve_public_image};
 use crate::uploads::{upload, UploadLimiter, MAX_CONCURRENT_UPLOADS};
 
 pub(crate) fn build_app(
-    token: TokenConfig,
     auth_state: AuthState,
     media_store: MediaStore,
     limiter: UploadLimiter,
@@ -43,7 +40,6 @@ pub(crate) fn build_app(
         .route("/uploads/*path", get(serve_image))
         .route("/i/*id", get(serve_public_image))
         .nest("/api", api_router())
-        .layer(AddExtensionLayer::new(token))
         .layer(AddExtensionLayer::new(auth_state))
         .layer(AddExtensionLayer::new(media_store))
         .layer(AddExtensionLayer::new(limiter))
@@ -54,13 +50,6 @@ pub(crate) fn build_app(
 async fn main() {
     env_logger::init();
 
-    let token = match load_token() {
-        Ok(token) => token,
-        Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(1);
-        }
-    };
     let auth_path = std::env::var(AUTH_FILE_ENV)
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from(AUTH_FILE_DEFAULT));
@@ -103,7 +92,6 @@ async fn main() {
     };
 
     let app = build_app(
-        token,
         auth_state,
         media_store,
         UploadLimiter::new(MAX_CONCURRENT_UPLOADS),

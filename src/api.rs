@@ -57,7 +57,7 @@ pub(crate) async fn thumbnail_image_impl(store: &MediaStore, raw_path: &str) -> 
 
 pub(crate) async fn thumbnail_image(
     Extension(store): Extension<MediaStore>,
-    _auth: ApiAuth,
+    _session: AdminSession,
     Query(query): Query<ThumbnailQuery>,
 ) -> Response<Body> {
     thumbnail_image_impl(&store, &query.path).await
@@ -279,7 +279,7 @@ pub(crate) async fn list_images_in(root: &std::path::Path) -> Result<Vec<ImageIt
 
 pub(crate) async fn list_images(
     Extension(store): Extension<MediaStore>,
-    _auth: ApiAuth,
+    _session: AdminSession,
     Query(query): Query<ImageListQuery>,
 ) -> Response<Body> {
     match store.query_images(&query) {
@@ -319,7 +319,7 @@ pub(crate) async fn delete_image_in(root: &std::path::Path, path: &str) -> Resul
 
 pub(crate) async fn delete_image(
     Extension(store): Extension<MediaStore>,
-    _auth: ApiAuth,
+    _session: AdminSession,
     Path(path): Path<String>,
 ) -> Response<Body> {
     let relative_input = strip_wildcard_prefix(&path).to_string();
@@ -774,23 +774,33 @@ mod tests {
         fs::write(std::path::Path::new("uploads").join(&rel), b"x")
             .await
             .unwrap();
+        let state = test_auth_state();
+        let (cookie, csrf) = admin_session_cookie(&state).await;
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            state,
+            test_media_store(),
+        );
 
         let request = Request::builder()
             .method("DELETE")
             .uri(format!("/api/images/{}", rel))
-            .header(header::AUTHORIZATION, "Bearer secret")
+            .header(header::COOKIE, &cookie)
+            .header(CSRF_HEADER, &csrf)
             .body(Body::empty())
             .unwrap();
-        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
         let request = Request::builder()
             .method("DELETE")
             .uri("/api/images/%2e%2e/Cargo.toml")
-            .header(header::AUTHORIZATION, "Bearer secret")
+            .header(header::COOKIE, &cookie)
+            .header(CSRF_HEADER, &csrf)
             .body(Body::empty())
             .unwrap();
-        let response = app_with_token("secret").oneshot(request).await.unwrap();
+        let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(std::path::Path::new("Cargo.toml").exists());
         let _ = fs::remove_dir_all(std::path::Path::new("uploads").join(&dir_name)).await;
@@ -807,7 +817,7 @@ mod tests {
         let auth_state = AuthState::new(base.join("auth.json"), record, false);
         let app = app_with_api_keys("secret", auth_state, test_media_store(), api_keys.clone());
 
-        // unauthenticated and static Bearer cannot manage API keys
+        // unauthenticated and non-API-key Bearer cannot manage API keys
         let response = app
             .clone()
             .oneshot(
@@ -891,10 +901,10 @@ mod tests {
         assert!(listed["items"][0].get("key").is_none());
         assert!(listed["items"][0].get("key_hash").is_none());
 
-        // use API key on business API, then see last_used_at in list
+        // use API key on v2 business API, then see last_used_at in list
         let request = Request::builder()
             .method("GET")
-            .uri("/api/images")
+            .uri("/api/v2/images?page=1&page_size=24")
             .header(header::AUTHORIZATION, format!("Bearer {}", key))
             .body(Body::empty())
             .unwrap();
@@ -970,7 +980,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/api/images")
+                    .uri("/api/v2/images?page=1&page_size=24")
                     .header(header::AUTHORIZATION, format!("Bearer {}", key))
                     .body(Body::empty())
                     .unwrap(),
@@ -1063,10 +1073,12 @@ mod tests {
             fs::write(&path, sample_png(2, 2)).await.unwrap();
             store.index_relative(&relative).unwrap();
         }
+        let state = test_auth_state();
+        let (cookie, _) = admin_session_cookie(&state).await;
         let app = app_with_token_limiter_auth_media(
             "secret",
             UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
-            test_auth_state(),
+            state,
             store,
         );
         let response = app
@@ -1075,7 +1087,7 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri("/api/images?page=1&page_size=2&q=file-1")
-                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1093,11 +1105,12 @@ mod tests {
             .starts_with("/api/thumbnail?path="));
 
         let response = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
                     .uri("/api/images")
-                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1108,6 +1121,19 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["items"].as_array().unwrap().len(), 3);
         assert_eq!(json["total"], 3);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let _ = fs::remove_dir_all(&base).await;
     }
 

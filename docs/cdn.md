@@ -16,7 +16,7 @@
 
 | 分类 | 路径 | 鉴权 | 源站 `Cache-Control` | CDN 建议 |
 | --- | --- | --- | --- | --- |
-| 管理 / 会话 / 图片操作 API（v2 + 旧版） | `GET/POST /api/v2/images`、`GET /api/v2/images/resolve`（临时旧路径解析）、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`；`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*` | Bearer token 或会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`） | `private, no-store` | **不缓存 / 绕过缓存** |
+| 管理 / 会话 / 图片操作 API（v2 + 旧版） | `GET/POST /api/v2/images`、`GET /api/v2/images/resolve`（临时旧路径解析）、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`；`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*` | v2：API Key Bearer 或会话 Cookie；旧接口与 `/api/v2/api-keys*`：仅管理员会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`，旧接口拒绝 API Key） | `private, no-store` | **不缓存 / 绕过缓存** |
 | 旧版兼容别名 | `POST /upload`（同 `/api/upload`）；`GET /thumbnail?path=...`（`307` 跳转到 `/api/thumbnail?path=...`）；`GET /thumbnails/*path`（已移除，返回 `404`） | 同对应正式接口 | `no-store` | **不缓存 / 绕过缓存**；新接入只用 `/api/*` |
 | 公开图片统一入口（无后缀） | `GET /i/{id}` | 无 | `no-store`（`302` 重定向） | 不缓存；默认缓存策略不会缓存 302 |
 | 公开图片缓存目标（带后缀） | `GET /i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif` | 无 | `public, max-age=31536000, immutable`（无 `Vary`） | 按 URL 长缓存；无需请求头/自定义 Cache Key |

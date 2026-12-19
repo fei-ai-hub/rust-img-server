@@ -7,15 +7,12 @@ use argon2::{
 };
 use async_trait::async_trait;
 use axum::{
-    body::{Bytes, Empty},
     extract::{Extension, FromRequest, RequestParts},
     http::{header, HeaderMap, HeaderValue, Method},
-    response::IntoResponse,
 };
 use hyper::{Body, Response, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::fs;
@@ -439,7 +436,7 @@ where
 }
 
 pub(crate) enum ApiAuth {
-    Token,
+    ApiKey,
     Session,
 }
 
@@ -456,38 +453,60 @@ where
             .and_then(|headers| headers.get(header::AUTHORIZATION))
             .is_some();
         if has_authorization {
-            UploadAuth::from_request(req)
-                .await
-                .map_err(|_| unauthorized_response())?;
-            return Ok(ApiAuth::Token);
+            let provided = req
+                .headers()
+                .and_then(|headers| headers.get(header::AUTHORIZATION))
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_bearer_token)
+                .ok_or_else(unauthorized_response)?;
+            let store = req
+                .extensions()
+                .and_then(|extensions| extensions.get::<ApiKeyStore>())
+                .cloned()
+                .ok_or_else(unauthorized_response)?;
+            if store.authenticate(provided, unix_now()).await.is_some() {
+                return Ok(ApiAuth::ApiKey);
+            }
+            return Err(unauthorized_response());
         }
 
-        let auth = req
-            .extensions()
-            .and_then(|extensions| extensions.get::<AuthState>())
-            .cloned()
-            .ok_or_else(unauthorized_response)?;
-        let method = req.method().clone();
-        let headers = req.headers().cloned().ok_or_else(unauthorized_response)?;
-        let id = session_id_from_cookie(&headers).ok_or_else(unauthorized_response)?;
-        let session = auth.session(&id).await.ok_or_else(unauthorized_response)?;
-        if session.must_change_password {
-            return Err(error_response(
-                StatusCode::FORBIDDEN,
-                Some("password_change_required"),
-            ));
-        }
-        if !is_safe_method(&method) && !csrf_matches(&headers, &session.csrf_token) {
-            return Err(forbidden_response());
-        }
-        let _ = (
-            id,
-            session.username,
-            session.must_change_password,
-            session.csrf_token,
-        );
-        Ok(ApiAuth::Session)
+        let session = cookie_session_from_request(req).await?;
+        Ok(session)
     }
+}
+
+#[allow(clippy::result_large_err)]
+async fn cookie_session_from_request<B>(
+    req: &mut RequestParts<B>,
+) -> Result<ApiAuth, Response<Body>>
+where
+    B: Send,
+{
+    let auth = req
+        .extensions()
+        .and_then(|extensions| extensions.get::<AuthState>())
+        .cloned()
+        .ok_or_else(unauthorized_response)?;
+    let method = req.method().clone();
+    let headers = req.headers().cloned().ok_or_else(unauthorized_response)?;
+    let id = session_id_from_cookie(&headers).ok_or_else(unauthorized_response)?;
+    let session = auth.session(&id).await.ok_or_else(unauthorized_response)?;
+    if session.must_change_password {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            Some("password_change_required"),
+        ));
+    }
+    if !is_safe_method(&method) && !csrf_matches(&headers, &session.csrf_token) {
+        return Err(forbidden_response());
+    }
+    let _ = (
+        id,
+        session.username,
+        session.must_change_password,
+        session.csrf_token,
+    );
+    Ok(ApiAuth::Session)
 }
 
 pub(crate) struct AdminSession;
@@ -691,9 +710,6 @@ pub(crate) async fn session_logout(
     response
 }
 
-#[derive(Clone)]
-pub(crate) struct TokenConfig(pub(crate) Arc<String>);
-
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -705,107 +721,12 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-pub(crate) fn validate_token(raw: Option<String>) -> Result<TokenConfig, &'static str> {
-    match raw {
-        Some(token) => {
-            let token = token.trim();
-            if token.is_empty() {
-                return Err("UPLOAD_TOKEN environment variable is not set or empty");
-            }
-            if !token
-                .bytes()
-                .all(|byte| byte.is_ascii() && !byte.is_ascii_control())
-            {
-                return Err("UPLOAD_TOKEN must contain only printable ASCII characters");
-            }
-            Ok(TokenConfig(Arc::new(token.to_string())))
-        }
-        None => Err("UPLOAD_TOKEN environment variable is not set or empty"),
-    }
-}
-
-pub(crate) fn load_token_from(
-    env_token: Option<String>,
-    file_path: Option<String>,
-) -> Result<TokenConfig, String> {
-    if let Some(path) = file_path {
-        let path = path.trim();
-        if !path.is_empty() {
-            let contents = std::fs::read_to_string(path)
-                .map_err(|error| format!("failed to read UPLOAD_TOKEN_FILE {}: {}", path, error))?;
-            return validate_token(Some(contents)).map_err(str::to_string);
-        }
-    }
-    validate_token(env_token).map_err(str::to_string)
-}
-
-pub(crate) fn load_token() -> Result<TokenConfig, String> {
-    load_token_from(
-        std::env::var("UPLOAD_TOKEN").ok(),
-        std::env::var("UPLOAD_TOKEN_FILE").ok(),
-    )
-}
-
-pub(crate) struct Unauthorized;
-
-impl IntoResponse for Unauthorized {
-    type Body = Empty<Bytes>;
-    type BodyError = Infallible;
-
-    fn into_response(self) -> Response<Self::Body> {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        (StatusCode::UNAUTHORIZED, headers, ()).into_response()
-    }
-}
-
 pub(crate) fn parse_bearer_token(value: &str) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("Bearer") {
         return None;
     }
     Some(token.trim_start_matches(' '))
-}
-
-pub(crate) struct UploadAuth;
-
-#[async_trait]
-impl<B> FromRequest<B> for UploadAuth
-where
-    B: Send,
-{
-    type Rejection = Unauthorized;
-
-    async fn from_request(req: &mut RequestParts<B>) -> Result<Self, Self::Rejection> {
-        let expected = req
-            .extensions()
-            .and_then(|ext| ext.get::<TokenConfig>())
-            .ok_or(Unauthorized)?
-            .0
-            .clone();
-
-        let provided = req
-            .headers()
-            .and_then(|headers| headers.get(header::AUTHORIZATION))
-            .and_then(|value| value.to_str().ok())
-            .and_then(parse_bearer_token)
-            .map(str::to_string)
-            .ok_or(Unauthorized)?;
-
-        if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
-            return Ok(UploadAuth);
-        }
-        if let Some(store) = req
-            .extensions()
-            .and_then(|ext| ext.get::<ApiKeyStore>())
-            .cloned()
-        {
-            if store.authenticate(&provided, unix_now()).await.is_some() {
-                return Ok(UploadAuth);
-            }
-        }
-        Err(Unauthorized)
-    }
 }
 
 #[cfg(test)]
@@ -834,133 +755,13 @@ mod tests {
     }
 
     #[test]
-    fn validate_token_accepts_non_empty() {
-        let config = validate_token(Some("abc123".to_string())).unwrap();
-        assert_eq!(*config.0, "abc123".to_string());
-    }
-
-    #[test]
-    fn validate_token_trims_surrounding_whitespace() {
-        let config = validate_token(Some("  secret  ".to_string())).unwrap();
-        assert_eq!(*config.0, "secret".to_string());
-    }
-
-    #[test]
-    fn validate_token_rejects_none() {
-        assert!(validate_token(None).is_err());
-    }
-
-    #[test]
-    fn validate_token_rejects_empty() {
-        assert!(validate_token(Some(String::new())).is_err());
-    }
-
-    #[test]
-    fn validate_token_rejects_whitespace_only() {
-        assert!(validate_token(Some("   ".to_string())).is_err());
-    }
-
-    #[test]
-    fn validate_token_rejects_non_ascii() {
-        assert!(validate_token(Some("密码".to_string())).is_err());
-    }
-
-    #[test]
-    fn validate_token_rejects_control_characters() {
-        assert!(validate_token(Some("sec\nret".to_string())).is_err());
-        assert!(validate_token(Some("sec\tret".to_string())).is_err());
-    }
-
-    #[tokio::test]
-    async fn extractor_accepts_valid_token() {
-        let mut parts = request_with_auth(Some("Bearer secret"));
-        assert!(UploadAuth::from_request(&mut parts).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn extractor_rejects_missing_header() {
-        let mut parts = request_with_auth(None);
-        assert!(UploadAuth::from_request(&mut parts).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn extractor_rejects_wrong_token() {
-        let mut parts = request_with_auth(Some("Bearer wrong"));
-        assert!(UploadAuth::from_request(&mut parts).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn extractor_rejects_non_bearer_scheme() {
-        let mut parts = request_with_auth(Some("Basic secret"));
-        assert!(UploadAuth::from_request(&mut parts).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn extractor_rejects_bare_token_without_scheme() {
-        let mut parts = request_with_auth(Some("secret"));
-        assert!(UploadAuth::from_request(&mut parts).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn extractor_rejects_empty_token() {
-        let mut parts = request_with_auth(Some("Bearer "));
-        assert!(UploadAuth::from_request(&mut parts).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn extractor_accepts_lowercase_bearer_scheme() {
-        let mut parts = request_with_auth(Some("bearer secret"));
-        assert!(UploadAuth::from_request(&mut parts).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn extractor_accepts_multiple_spaces_after_scheme() {
-        let mut parts = request_with_auth(Some("Bearer   secret"));
-        assert!(UploadAuth::from_request(&mut parts).await.is_ok());
-    }
-
-    #[test]
-    fn load_token_prefers_file_over_env() {
-        let path = std::env::temp_dir().join(format!("img-server-token-{}.txt", Uuid::new_v4()));
-        std::fs::write(&path, "file-secret\n").unwrap();
-        let config = load_token_from(
-            Some("env-secret".to_string()),
-            Some(path.to_string_lossy().into_owned()),
-        )
-        .unwrap();
-        assert_eq!(*config.0, "file-secret");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn load_token_falls_back_to_env_when_file_path_blank() {
-        let config =
-            load_token_from(Some("env-secret".to_string()), Some("   ".to_string())).unwrap();
-        assert_eq!(*config.0, "env-secret");
-    }
-
-    #[test]
-    fn load_token_rejects_missing_file() {
-        let missing =
-            std::env::temp_dir().join(format!("img-server-missing-token-{}.txt", Uuid::new_v4()));
-        let result = load_token_from(
-            Some("env-secret".to_string()),
-            Some(missing.to_string_lossy().into_owned()),
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn load_token_rejects_empty_file() {
-        let path =
-            std::env::temp_dir().join(format!("img-server-empty-token-{}.txt", Uuid::new_v4()));
-        std::fs::write(&path, "  \n").unwrap();
-        let result = load_token_from(
-            Some("env-secret".to_string()),
-            Some(path.to_string_lossy().into_owned()),
-        );
-        assert!(result.is_err());
-        let _ = std::fs::remove_file(&path);
+    fn parse_bearer_token_accepts_standard_forms() {
+        assert_eq!(parse_bearer_token("Bearer secret"), Some("secret"));
+        assert_eq!(parse_bearer_token("bearer secret"), Some("secret"));
+        assert_eq!(parse_bearer_token("Bearer   secret"), Some("secret"));
+        assert_eq!(parse_bearer_token("Basic secret"), None);
+        assert_eq!(parse_bearer_token("secret"), None);
+        assert_eq!(parse_bearer_token("Bearer "), Some(""));
     }
 
     #[test]
@@ -1336,7 +1137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_key_bearer_authenticates_like_static_token() {
+    async fn api_key_bearer_authenticates_on_v2_and_is_rejected_on_legacy() {
         let (api_keys, base) = temp_api_key_store().await;
         let created = api_keys
             .create("api-test", Some(90), unix_now())
@@ -1351,7 +1152,7 @@ mod tests {
 
         let request = Request::builder()
             .method("GET")
-            .uri("/api/images")
+            .uri("/api/v2/images?page=1&page_size=24")
             .header(header::AUTHORIZATION, format!("Bearer {}", created.key))
             .body(Body::empty())
             .unwrap();
@@ -1360,9 +1161,34 @@ mod tests {
         let listed = api_keys.list(unix_now()).await;
         assert!(listed[0].last_used_at.is_some());
 
+        for path in ["/api/images", "/api/thumbnail?path=missing.png"] {
+            let request = Request::builder()
+                .method("GET")
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {}", created.key))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(
+                response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+                "Bearer"
+            );
+        }
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/upload")
+            .header(header::AUTHORIZATION, format!("Bearer {}", created.key))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"base64_img":"data:image/png;base64,AAAA"}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
         let request = Request::builder()
             .method("GET")
-            .uri("/api/images")
+            .uri("/api/v2/images?page=1&page_size=24")
             .header(header::AUTHORIZATION, "Bearer ris_invalid")
             .body(Body::empty())
             .unwrap();
@@ -1375,17 +1201,17 @@ mod tests {
 
         let request = Request::builder()
             .method("GET")
-            .uri("/api/images")
+            .uri("/api/v2/images?page=1&page_size=24")
             .header(header::AUTHORIZATION, "Bearer secret")
             .body(Body::empty())
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
         api_keys.revoke(&created.item.id, unix_now()).await.unwrap();
         let request = Request::builder()
             .method("GET")
-            .uri("/api/images")
+            .uri("/api/v2/images?page=1&page_size=24")
             .header(header::AUTHORIZATION, format!("Bearer {}", created.key))
             .body(Body::empty())
             .unwrap();
@@ -1395,11 +1221,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn must_change_session_is_blocked_but_bearer_token_still_works() {
+    async fn legacy_endpoints_require_admin_cookie_session() {
         let state = test_auth_state();
-        let app = app_with_auth_state("secret", state);
-        let (_, cookie, _) = login_request(&app, "admin", "").await;
-        let cookie_pair = cookie.unwrap().split(';').next().unwrap().to_string();
+        let (cookie, csrf) = admin_session_cookie(&state).await;
+        let (store, base) = temp_media_store();
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            state,
+            store,
+        );
 
         let response = app
             .clone()
@@ -1407,15 +1238,58 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri("/api/images")
-                    .header(header::COOKIE, &cookie_pair)
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        assert!(String::from_utf8_lossy(&body).contains("password_change_required"));
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+            "Bearer"
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/images")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/thumbnail?path=missing.png")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         let upload_body = r#"{"base64_img":"data:image/png;base64,iVBORw0KGgo="}"#;
         let response = app
@@ -1424,18 +1298,86 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/upload")
-                    .header(header::AUTHORIZATION, "Bearer secret")
                     .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
                     .body(Body::from(upload_body))
                     .unwrap(),
             )
             .await
             .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/upload")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .header(CSRF_HEADER, &csrf)
+                    .body(Body::from("not-json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn must_change_session_is_blocked_but_api_key_still_works_on_v2() {
+        let state = test_auth_state();
+        let (store, base) = temp_media_store();
+        let app = app_with_token_limiter_auth_media(
+            "secret",
+            UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
+            state,
+            store,
+        );
+        let (_, cookie, _) = login_request(&app, "admin", "").await;
+        let cookie_pair = cookie.unwrap().split(';').next().unwrap().to_string();
+
+        for uri in ["/api/v2/images?page=1&page_size=24", "/api/images"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .header(header::COOKIE, &cookie_pair)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("password_change_required"));
+        }
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v2/images?page=1&page_size=24")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(v2_upload_request(Some("image/png"), sample_png(2, 2)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        let upload_info: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let uri = upload_info["uri"].as_str().unwrap().to_string();
-        let rel = uri.trim_start_matches("/uploads/").to_string();
+        let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
 
         let response = app
             .clone()
@@ -1449,20 +1391,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(list["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["path"] == rel));
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
         let response = app
             .oneshot(
                 Request::builder()
                     .method("DELETE")
-                    .uri(format!("/api/images/{}", rel))
+                    .uri(format!("/api/v2/images/{}", id))
                     .header(header::AUTHORIZATION, "Bearer secret")
                     .body(Body::empty())
                     .unwrap(),
@@ -1470,7 +1405,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let _ = tokio::fs::remove_file(std::path::Path::new("uploads").join(&rel)).await;
+        let _ = fs::remove_dir_all(&base).await;
     }
 
     #[tokio::test]
@@ -1519,6 +1454,7 @@ mod tests {
             .await
             .unwrap();
 
+        // 带 Authorization 头时旧接口不回落会话 Cookie；有效 API Key 也不行
         let response = app
             .clone()
             .oneshot(
@@ -1526,7 +1462,7 @@ mod tests {
                     .method("GET")
                     .uri("/api/images")
                     .header(header::COOKIE, &new_cookie)
-                    .header(header::AUTHORIZATION, "Bearer wrong")
+                    .header(header::AUTHORIZATION, "Bearer secret")
                     .body(Body::empty())
                     .unwrap(),
             )

@@ -73,6 +73,25 @@ impl ApiKeyStore {
             keys: Arc::new(Mutex::new(Vec::new())),
         }
     }
+
+    pub(crate) fn with_test_key(key: &str) -> Self {
+        let record = ApiKeyRecord {
+            id: Uuid::new_v4().to_simple().to_string(),
+            name: "test-key".to_string(),
+            prefix: key.chars().take(12).collect(),
+            key_hash: hash_api_key(key),
+            created_at: 0,
+            expires_at: None,
+            last_used_at: None,
+            revoked_at: None,
+        };
+        Self {
+            path: Arc::new(
+                std::env::temp_dir().join(format!("img-api-keys-test-{}.json", Uuid::new_v4())),
+            ),
+            keys: Arc::new(Mutex::new(vec![record])),
+        }
+    }
 }
 
 pub(crate) fn unix_now() -> u64 {

@@ -430,10 +430,12 @@ mod tests {
         let v2_thumb_uri = format!("/api/v2/images/{}/thumbnail", media_id);
         let thumb_path = cache_file_path(&store.thumb_dir, std::path::Path::new(relative), "jpg");
         let webp_path = cache_file_path(&store.webp_dir, std::path::Path::new(relative), "webp");
+        let state = test_auth_state();
+        let (cookie, _) = admin_session_cookie(&state).await;
         let app = app_with_token_limiter_auth_media(
             "secret",
             UploadLimiter::new(MAX_CONCURRENT_UPLOADS),
-            test_auth_state(),
+            state,
             store.clone(),
         );
         let thumbnail_uri = format!("/api/thumbnail?path={}", encode_query_value(relative));
@@ -444,6 +446,20 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri(&thumbnail_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&thumbnail_uri)
+                    .header(header::AUTHORIZATION, "Bearer secret")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -497,7 +513,7 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri(&thumbnail_uri)
-                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -569,7 +585,7 @@ mod tests {
                 Request::builder()
                     .method("GET")
                     .uri(&thumbnail_uri)
-                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
             )

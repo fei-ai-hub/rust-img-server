@@ -71,7 +71,6 @@ docker compose -f compose.yaml -f compose.dev.yaml up -d --build
 # 或
 docker build -f Dockerfile -t rust-img-server:dev .
 docker run -d --name img-server \
-  -e UPLOAD_TOKEN=secret \
   -v "$PWD/uploads:/opt/work/uploads" \
   -p 3000:3000 \
   rust-img-server:dev

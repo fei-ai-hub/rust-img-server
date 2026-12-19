@@ -5,7 +5,6 @@ pub(crate) use crate::media::*;
 pub(crate) use crate::public_images::*;
 pub(crate) use crate::uploads::*;
 pub(crate) use axum::{
-    extract::{FromRequest, RequestParts},
     http::{header, Request},
     Router,
 };
@@ -13,29 +12,17 @@ pub(crate) use hyper::{Body, Response, StatusCode};
 pub(crate) use image::codecs::jpeg::JpegEncoder;
 pub(crate) use rusqlite::{params, Connection};
 pub(crate) use std::path::PathBuf;
-pub(crate) use std::sync::Arc;
 pub(crate) use tokio::fs;
 pub(crate) use tower::ServiceExt;
 pub(crate) use uuid::Uuid;
 
-pub(crate) fn request_with_auth(value: Option<&str>) -> RequestParts<Body> {
-    let mut builder = Request::builder().method("POST").uri("/upload");
-    if let Some(v) = value {
-        builder = builder.header(header::AUTHORIZATION, v);
-    }
-    let mut req = builder.body(Body::empty()).unwrap();
-    req.extensions_mut()
-        .insert(TokenConfig(Arc::new("secret".to_string())));
-    RequestParts::new(req)
+pub(crate) fn app_with_token(api_key: &str) -> Router {
+    app_with_token_and_limiter(api_key, UploadLimiter::new(MAX_CONCURRENT_UPLOADS))
 }
 
-pub(crate) fn app_with_token(token: &str) -> Router {
-    app_with_token_and_limiter(token, UploadLimiter::new(MAX_CONCURRENT_UPLOADS))
-}
-
-pub(crate) fn app_with_token_and_limiter(token: &str, limiter: UploadLimiter) -> Router {
+pub(crate) fn app_with_token_and_limiter(api_key: &str, limiter: UploadLimiter) -> Router {
     app_with_token_and_limiter_and_auth(
-        token,
+        api_key,
         limiter,
         AuthState::new(
             std::env::temp_dir().join(format!("img-server-auth-{}.json", Uuid::new_v4())),
@@ -56,42 +43,35 @@ pub(crate) fn test_media_store() -> MediaStore {
 }
 
 pub(crate) fn app_with_token_and_limiter_and_auth(
-    token: &str,
+    api_key: &str,
     limiter: UploadLimiter,
     auth_state: AuthState,
 ) -> Router {
-    app_with_token_limiter_auth_media(token, limiter, auth_state, test_media_store())
+    app_with_token_limiter_auth_media(api_key, limiter, auth_state, test_media_store())
 }
 
 pub(crate) fn app_with_token_limiter_auth_media(
-    token: &str,
+    api_key: &str,
     limiter: UploadLimiter,
     auth_state: AuthState,
     media_store: MediaStore,
 ) -> Router {
-    app_with_token_limiter_auth_media_and_api_keys(
-        token,
-        limiter,
+    crate::build_app(
         auth_state,
         media_store,
-        ApiKeyStore::empty_for_test(),
+        limiter,
+        ApiKeyStore::with_test_key(api_key),
     )
 }
 
 pub(crate) fn app_with_token_limiter_auth_media_and_api_keys(
-    token: &str,
+    _token: &str,
     limiter: UploadLimiter,
     auth_state: AuthState,
     media_store: MediaStore,
     api_keys: ApiKeyStore,
 ) -> Router {
-    crate::build_app(
-        TokenConfig(Arc::new(token.to_string())),
-        auth_state,
-        media_store,
-        limiter,
-        api_keys,
-    )
+    crate::build_app(auth_state, media_store, limiter, api_keys)
 }
 
 pub(crate) fn app_with_api_keys(
@@ -109,18 +89,37 @@ pub(crate) fn app_with_api_keys(
     )
 }
 
+pub(crate) async fn admin_session_cookie(auth_state: &AuthState) -> (String, String) {
+    let (id, session) = auth_state.create_session("admin", false).await.unwrap();
+    (
+        format!("{}={}", SESSION_COOKIE_NAME, id),
+        session.csrf_token,
+    )
+}
+
+pub(crate) async fn admin_app_with_limiter(
+    api_key: &str,
+    limiter: UploadLimiter,
+) -> (Router, String, String) {
+    let state = test_auth_state();
+    let (cookie, csrf) = admin_session_cookie(&state).await;
+    let app = app_with_token_limiter_auth_media(api_key, limiter, state, test_media_store());
+    (app, cookie, csrf)
+}
+
 pub(crate) async fn temp_api_key_store() -> (ApiKeyStore, PathBuf) {
     let base = std::env::temp_dir().join(format!("img-api-keys-test-{}", Uuid::new_v4()));
     let store = ApiKeyStore::load(base.join("api_keys.json")).await.unwrap();
     (store, base)
 }
 
-pub(crate) fn upload_request(body: &'static str) -> Request<Body> {
+pub(crate) fn upload_request(body: &'static str, cookie: &str, csrf: &str) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri("/upload")
         .header("content-type", "application/json")
-        .header(header::AUTHORIZATION, "Bearer secret")
+        .header(header::COOKIE, cookie)
+        .header(CSRF_HEADER, csrf)
         .body(Body::from(body))
         .unwrap()
 }
