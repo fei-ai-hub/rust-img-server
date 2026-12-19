@@ -106,6 +106,39 @@ CDN 的缓存规则优先级高于源站响应头。**不能只依赖源站的 `
 - [ ] 修改规则后清理一次站点缓存（尤其旧 `/thumbnails/*`、`/thumbnail`、`/api/*` 已缓存响应）。
 - [ ] 发布后验证未鉴权请求 `/api/images`、`/api/thumbnail?path=...` 始终返回 `401`，不会在鉴权请求之后命中缓存返回 `200`。
 
+### EdgeOne 规则引擎：为 `/i/*` 配置自定义 Cache Key（加入 `Accept`）
+
+EdgeOne 站点级“自定义 Cache Key”只支持查询字符串和忽略大小写；要把 HTTP 请求头加入缓存键，必须使用**规则引擎**：
+
+1. 登录 EdgeOne 控制台，进入站点 `pic.feilewu.cn` → **站点加速** → **规则引擎**。
+2. 单击**创建规则** → **新增空白规则**。
+3. 匹配条件：
+   - Host 匹配 `pic.feilewu.cn`
+   - 并且 URL Path 匹配 `/i/*`（只作用于新的无扩展名公开访问接口）
+4. 单击**操作** → 选择 **自定义 Cache Key**。
+5. 在“HTTP 请求头”类型下添加请求头 **`Accept`**（保持查询字符串默认全部保留或不影响 `/i/{id}`；只把 `Accept` 加入缓存键，不要配置成固定值）。
+6. 单击**保存并发布**（只保存不发布不会生效）。
+7. **清除缓存**：清理整个站点缓存，或至少清理 `/i/*` 的旧缓存（之前按 URL-only 缓存的 PNG/WebP 必须先清掉）。
+8. 验证（使用两个不同 `Accept`，顺序可反）：
+
+   ```bash
+   # 应返回 image/webp，Vary: Accept
+   curl -sSI -H 'Accept: image/webp' https://pic.feilewu.cn/i/<id> \
+     | grep -iE 'HTTP/|content-type|vary|eo-cache-status'
+
+   # 再次请求不带 Accept 应返回原始 image/png，而不是 WebP
+   curl -sSI https://pic.feilewu.cn/i/<id> \
+     | grep -iE 'HTTP/|content-type|vary|eo-cache-status'
+
+   # 重复一次应分别命中各自缓存（第二次开始 EO-Cache-Status: HIT）
+   ```
+
+说明：
+
+- 若把完整 `Accept` 原样加入缓存键，不同浏览器/版本的 `Accept` 字符串会产生多个缓存变体，功能正确但命中率可能下降；仍需保证至少 WebP 与不支持 WebP 的请求不会串用。
+- 若后续要求更高缓存命中率，可以再引入规范化表示（例如按明确格式的查询参数/独立路径），但这会改变“仅 URL+Accept 协商”的约定。
+- 如果 EdgeOne 套餐/控制台不提供自定义 Cache Key 的 HTTP 请求头能力，则对 `/i/*` 配置“不缓存”，只让公开图片走源站，避免 WebP/原图串用。
+
 ### 快速自检命令
 
 ```bash
