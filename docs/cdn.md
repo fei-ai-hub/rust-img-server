@@ -3,7 +3,7 @@
 本服务按“是否允许 CDN / 共享缓存”统一划分请求路径。核心原则：
 
 - **动态与受保护接口统一放在 `/api/*`**：所有 `/api/*` 响应由路由层统一强制加上 `Cache-Control: private, no-store`，CDN 必须对 `/api/*` 不缓存（绕过缓存）。
-- **公开图片内容单独放在 `/uploads/*path`**：可被 CDN 长缓存；但响应带 `Vary: Accept`，CDN 需要区分 WebP 与原图表示。
+- **公开图片内容**：新访问地址为 `GET /i/{id}`（无扩展名），可被 CDN 长缓存；响应带 `Vary: Accept`，CDN 必须区分 WebP 与原图表示。旧 `GET /uploads/*path` 仅在迁移期保留，已降级为只返回原图字节（不做 WebP 协商、不发送 `Vary: Accept`）。
 - **健康检查保留根路径 `/healthz`、`/readyz`**：方便 Compose / 负载均衡探活，响应 `Cache-Control: no-store`，CDN 不缓存。
 - **Web 静态资源**：`/` 与 `/assets/*` 源站 `Cache-Control: no-cache`，其中 `index.html` 引用的 CSS/JS 带版本查询参数（如 `?v=1.6.0`），升级后 URL 自动变化。
 - **使用 CDN 时必须关闭源站侧 Nginx / OpenResty 反向代理缓存（`proxy_cache`）**：缓存只保留 CDN 一层；Nginx 仅做反向代理/转发，不缓存响应，也不额外添加或覆盖 `Cache-Control` 头。
@@ -12,18 +12,21 @@
 
 | 分类 | 路径 | 鉴权 | 源站 `Cache-Control` | CDN 建议 |
 | --- | --- | --- | --- | --- |
-| 管理 / 会话 / 图片操作 API | `GET /api/images`、`DELETE /api/images/*path`、`POST /api/upload`、`GET /api/thumbnail?path=...`、`GET/POST/DELETE /api/session`、`POST /api/session/password` | Bearer token 或会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`） | `private, no-store` | **不缓存 / 绕过缓存** |
+| 管理 / 会话 / 图片操作 API（v2 + 旧版） | `GET/POST /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`；`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*` | Bearer token 或会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`） | `private, no-store` | **不缓存 / 绕过缓存** |
 | 旧版兼容别名 | `POST /upload`（同 `/api/upload`）；`GET /thumbnail?path=...`（`307` 跳转到 `/api/thumbnail?path=...`）；`GET /thumbnails/*path`（已移除，返回 `404`） | 同对应正式接口 | `no-store` | **不缓存 / 绕过缓存**；新接入只用 `/api/*` |
-| 公开图片资源 | `GET /uploads/*path` | 无 | `public, max-age=31536000, immutable`；`Vary: Accept` | 可长缓存，**必须区分 `Accept`（WebP/原图）** |
+| 新公开图片访问 | `GET /i/{id}` | 无 | `public, max-age=31536000, immutable`；`Vary: Accept` | 可长缓存，**必须区分 `Accept`（WebP/原图）** |
+| 旧公开图片兼容 | `GET /uploads/*path`（迁移期保留） | 无 | `public, max-age=31536000, immutable`；不返回 `Vary: Accept`（固定原图） | 可长缓存；旧路径最终移除 |
 | Web 界面静态资源 | `GET /`、`GET /assets/app.css`、`GET /assets/app.js` | 无 | `no-cache` | `/` 遵循源站或部署后清理；`/assets/*` 按含 `?v=` 的完整 URL 缓存 |
 | 健康检查 | `GET /healthz`、`GET /readyz` | 无 | `no-store` | **不缓存** |
 
 ### 路径约定
 
 - **`/api/*`**：只放管理、鉴权、上传、缩略图等需要动态处理/鉴权的接口；不要把受保护接口放到根路径或其他可被静态规则命中的路径。
-- **`/api/thumbnail?path=<urlencoded>`**：受保护的缩略图接口。使用无图片扩展名的查询参数路径，避免 CDN 按图片扩展名强制缓存。旧 `/thumbnail?path=...` 返回 `307` 到 `/api/thumbnail?path=...`；旧 `/thumbnails/*path` 已移除。
-- **`/api/upload`**：上传图片正式路径；旧 `POST /upload` 保留兼容，行为相同。
-- **`/uploads/*path`**：唯一的公开图片内容路径，支持 CDN 加速；不要把 API 或敏感文件放到 `uploads/`。
+- **`/api/v2/images`**：新的图片管理 API：`POST` 二进制上传（`Content-Type` 为图片类型，body ≤ 7 MiB）、`GET` 分页/搜索；`DELETE /api/v2/images/{id}` 删除；`GET /api/v2/images/{id}/thumbnail` 缩略图。全部位于 `/api/*` 下，禁止 CDN 缓存。
+- **`/i/{id}`**：新的公开图片访问路径，无扩展名；按 `Accept` 返回原图或 WebP，支持 CDN 长缓存。
+- **`/api/thumbnail?path=<urlencoded>`**：旧版缩略图接口（迁移期保留）。旧 `/thumbnail?path=...` 返回 `307` 到 `/api/thumbnail?path=...`；旧 `/thumbnails/*path` 已移除。
+- **`/api/upload` 与 `/upload`**：旧版 base64 JSON 上传接口（迁移期保留，不新增能力）；新接入使用 `POST /api/v2/images`。
+- **`/uploads/*path`**：旧公开图片路径，仅在迁移期保留并固定返回原图字节；不要把 API 或敏感文件放到 `uploads/`。
 - **`/healthz`、`/readyz`**：运维探活路径，不迁入 `/api/`，但响应禁止缓存。
 
 ## 源站 Nginx / OpenResty 反代缓存（使用 CDN 时必须关闭）
@@ -78,7 +81,7 @@ CDN 的缓存规则优先级高于源站响应头。**不能只依赖源站的 `
 
 1. **`/api/*`：不缓存（绕过 CDN 缓存，强制回源）**
    - 匹配路径前缀 `/api/`，缓存行为设为“不缓存”，不要开启“忽略源站 Cache-Control”。
-   - 覆盖：`/api/images`、`/api/images/*`、`/api/upload`、`/api/thumbnail`、`/api/session`、`/api/session/password`。
+   - 覆盖：`/api/v2/images*`、`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*`。
 2. **旧兼容路径：不缓存**
    - `/upload`、`/thumbnail`（`307`）、`/thumbnails/*`（`404`）全部绕过缓存。
 3. **`/healthz`、`/readyz`：不缓存**
@@ -87,9 +90,11 @@ CDN 的缓存规则优先级高于源站响应头。**不能只依赖源站的 `
 5. **`/assets/*`：按完整 URL（包含查询串）缓存**
    - 保留查询串作为缓存键的一部分（`app.js?v=...`）；每次发布新版本会更换 `?v=`，无需清理旧 JS/CSS。
    - 不要忽略查询串，否则会命中旧版本脚本。
-6. **`/uploads/*`：公开图片可长缓存（例如 7–30 天）**
-   - **必须正确处理 `Vary: Accept`**：本服务会按 `Accept` 返回 WebP（`image/webp`）或原图。请在 CDN 缓存键中纳入 `Accept`（至少区分“包含 `image/webp`”与“其他”），或选择对 `/uploads/*` 不缓存，避免把 WebP 响应发给不支持 WebP 的客户端或反之。
-   - 如果 CDN 的缓存键配置不支持请求头，请先对 `/uploads/*` 关闭强制缓存，确认后再调整。
+6. **`/i/*`：新公开图片可长缓存（例如 7–30 天）**
+   - **必须正确处理 `Vary: Accept`**：本服务会按 `Accept` 返回 WebP（`image/webp`）或原图。请在 CDN 缓存键中纳入 `Accept`（至少区分“包含 `image/webp`”与“其他”），或选择对 `/i/*` 不缓存，避免把 WebP 响应发给不支持 WebP 的客户端或反之。
+   - 如果 CDN 的缓存键配置不支持请求头，请先对 `/i/*` 关闭强制缓存，确认后再调整。
+7. **`/uploads/*`：迁移期旧公开图片**
+   - 已固定返回原图字节（不协商 WebP，不发 `Vary: Accept`），可按原图 URL 直接缓存；旧接口流量归零后按迁移计划关闭。
 
 ### EdgeOne 检查清单
 
@@ -97,7 +102,7 @@ CDN 的缓存规则优先级高于源站响应头。**不能只依赖源站的 `
 - [ ] `/api/*` 规则为“不缓存 / 绕过缓存”，且没有开启“忽略源站 Cache-Control”。
 - [ ] `/thumbnail`、`/upload`、`/healthz`、`/readyz` 不缓存。
 - [ ] `/assets/*` 缓存键包含查询串（保留 `?v=`）。
-- [ ] `/uploads/*` 缓存键区分 `Accept`，或关闭缓存。
+- [ ] `/i/*` 缓存键区分 `Accept`，或关闭缓存；`/uploads/*` 迁移期可按固定原图缓存。
 - [ ] 修改规则后清理一次站点缓存（尤其旧 `/thumbnails/*`、`/thumbnail`、`/api/*` 已缓存响应）。
 - [ ] 发布后验证未鉴权请求 `/api/images`、`/api/thumbnail?path=...` 始终返回 `401`，不会在鉴权请求之后命中缓存返回 `200`。
 
@@ -115,7 +120,7 @@ curl -sSI https://<domain>/api/images | grep -iE 'HTTP/|cache-control|www-authen
 curl -sSI 'https://<domain>/api/thumbnail?path=x.png' | grep -iE 'HTTP/|cache-control'
 
 # 3) 先鉴权请求 200，再未鉴权请求必须仍是 401（防止共享缓存泄漏）
-# 4) 公开图片带/不带 Accept: image/webp 的 Content-Type 与 Vary 正确
-curl -sSI https://<domain>/uploads/<path>.png | grep -iE 'content-type|vary|cache-control'
-curl -sSI -H 'Accept: image/webp' https://<domain>/uploads/<path>.png | grep -iE 'content-type|vary'
+# 4) 新公开 /i/{id} 带/不带 Accept: image/webp 的 Content-Type 与 Vary 正确
+curl -sSI https://<domain>/i/<id> | grep -iE 'content-type|vary|cache-control'
+curl -sSI -H 'Accept: image/webp' https://<domain>/i/<id> | grep -iE 'content-type|vary'
 ```

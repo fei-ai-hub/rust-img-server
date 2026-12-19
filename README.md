@@ -4,7 +4,7 @@
 
 当前版本：`v1.6.0`。
 
-一个单文件 Rust/axum 图片上传与读取服务：`POST /api/upload`（旧 `POST /upload` 兼容别名）校验 token 后接收 base64 图片并落盘，`GET /uploads/*path` 公开返回图片并在客户端显式支持 WebP 时按需输出 WebP；内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
+一个单文件 Rust/axum 图片上传与读取服务：新上传接口 `POST /api/v2/images` 校验 token/会话后接收原始二进制图片并落盘，公开访问地址 `GET /i/{id}` 不带扩展名并按 `Accept` 返回原图或 WebP；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
 
 - 接口参考：[docs/api.md](docs/api.md)
 - CDN 与接口缓存分类：[docs/cdn.md](docs/cdn.md)
@@ -30,24 +30,25 @@
 | `RUST_IMG_SERVER_MEM_LIMIT` | Compose 内存限制 | `1g` |
 | `RUST_IMG_SERVER_CPUS` | Compose CPU 限制 | `2.0` |
 
-`POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 同时支持原有 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）；现有 Bearer 调用方式保持不变。`POST /upload` 为兼容别名；`GET /thumbnail?path=...` 会以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
+新管理 API `POST /api/v2/images`、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 同时支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）。旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结；`POST /upload` 为旧兼容别名，`GET /thumbnail?path=...` 以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /i/{id}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
 
 ### CDN 缓存分类
 
 - **使用 CDN 时必须关闭源站 Nginx/OpenResty 反向代理缓存（`proxy_cache off`）**，只保留 CDN 一层缓存；Nginx 仅做转发，不额外注入/覆盖 `Cache-Control`。
 - 所有动态/受保护管理 API 统一在 **`/api/*`** 下，源站响应强制 `Cache-Control: private, no-store`；使用 CDN 时必须对 `/api/*` 配置**不缓存/绕过缓存**。
-- 公开图片 `GET /uploads/*path` 可被 CDN 长缓存（`public, max-age=31536000, immutable`），但响应带 `Vary: Accept`，CDN 缓存键必须区分 WebP/原图（或关闭该路径缓存）。
+- 新公开图片 `GET /i/{id}`（无扩展名）可被 CDN 长缓存（`public, max-age=31536000, immutable`），响应带 `Vary: Accept`，CDN 缓存键必须区分 WebP/原图（或关闭该路径缓存）。
+- 旧 `GET /uploads/*path` 迁移期保留并固定返回原图字节（不协商 WebP、无 `Vary`），迁移完成后移除。
 - `/healthz`、`/readyz` 响应 `no-store`；`/` 与 `/assets/*` 源站为 `no-cache`，其中静态资源使用 `?v=<version>` 版本化查询参数。
 - 完整分类表、EdgeOne 推荐规则与自检命令见 [docs/cdn.md](docs/cdn.md)。
 
-`GET /uploads/*path` 默认原样返回上传文件与原始 `Content-Type`；仅当请求头显式包含 `Accept: image/webp`（q>0）且源文件为 png/jpg/jpeg 时，懒生成并缓存 WebP 返回，响应带 `Vary: Accept`（转换失败回退原图）。GIF 动图、已是 WebP 的文件以及 `*/*`、`image/webp;q=0` 等请求保持原文件行为。
+新公开访问 `GET /i/{id}` 不带扩展名：源图为 png/jpg/jpeg 且请求头显式包含 `Accept: image/webp`（q>0）时懒生成并缓存 WebP 返回，响应带 `Vary: Accept`（转换失败回退原图）；GIF 动图、已是 WebP 的文件以及 `*/*`、`image/webp;q=0` 等请求返回原文件字节与存储的 MIME。旧 `GET /uploads/*path` 迁移期保留但降级为只返回原图字节（不做 WebP 协商、无 `Vary`）。
 
 > 上传接口只限制请求大小和并发；per-IP 速率限制、磁盘配额和请求总超时建议放在 TLS 反向代理层配置。公网部署不要把 3000 端口直接暴露到公网。
 
 ## 上传限制
 
-- 请求 JSON body ≤ **10 MiB**（含 base64 编码开销）
-- 解码后的图片 ≤ **7 MiB**
+- 旧 base64 JSON 上传请求 body ≤ **10 MiB**（含 base64 编码开销）
+- 新 `POST /api/v2/images` 原始二进制 body ≤ **7 MiB**；解码后的图片同样 ≤ **7 MiB**
 - 同时处理的上传请求 ≤ **8** 个；超过时最多排队 2 秒，仍无空闲返回 `429 Too Many Requests`（带 `Retry-After: 1`）
 - 上传 body 读取超过 **30 秒**返回 `408 Request Timeout`
 - 超限返回 `413 Payload Too Large`，不会落盘
@@ -60,12 +61,12 @@
 - 默认账号 `admin`，**初始密码为空**；首次登录后必须设置新密码（8–128 个字符），设置前不能访问图片管理功能
 - 密码使用 Argon2id 哈希并保存在持久化状态文件 `data/auth.json`（容器内 `/opt/work/data/auth.json`，需挂载状态目录）
 - 登录后使用 `HttpOnly` + `SameSite=Strict` 会话 Cookie，非 GET 请求自动附带 CSRF token；可在顶栏修改密码或退出登录
-- SQLite 元数据索引驱动的分页网格（每页 24 张，可切换 48/96）与路径搜索防抖；卡片懒加载服务端缩略图（失败回退原图），新窗口打开原图
-- 复制图片的绝对访问 URL
-- 拖拽或选择多张图片依次上传（PNG / WebP / JPG / GIF，单张 ≤ 7 MiB）
+- 通过 v2 接口分页/搜索浏览图片（每页 24 张，可切换 48/96）与路径搜索防抖；卡片懒加载服务端缩略图（失败回退 `/i/{id}`），新窗口打开原图
+- 复制图片的无扩展名绝对访问 URL（`/i/{id}`）
+- 拖拽或选择多张图片依次二进制上传（PNG / WebP / JPG / GIF，单张 ≤ 7 MiB）
 - 删除图片（带确认提示）；Cookie 会话收到 `401` 回到登录页，收到 `403 password_change_required` 进入强制改密页
 
-管理界面和静态资源已内嵌在二进制中，不需要额外的 Node 构建链或静态文件服务。静态页面本身公开但不包含图片数据；`/api/*` 管理接口（`GET /api/images`、`DELETE /api/images/*path`、`POST /api/upload`、`GET /api/thumbnail?path=...` 等）同时支持会话 Cookie 和原有 Bearer token。`GET /api/images` 支持 `page`、`page_size`（默认 24，最大 100）和 `q` 路径搜索；不传任何分页/搜索参数时仍返回全部图片以兼容旧调用。删除只允许 `uploads/` 下的普通图片文件，拒绝路径穿越、目录和符号链接，并同步删除 SQLite 索引、缩略图和 WebP 缓存。租用/忘记密码时停止容器并删除状态目录中的 `auth.json` 即可重置为初始空密码。
+管理界面和静态资源已内嵌在二进制中，不需要额外的 Node 构建链或静态文件服务。静态页面本身公开但不包含图片数据；管理界面使用 `/api/v2/images` 系列接口（缩略图、上传、删除、分页搜索）和 `/i/{id}` 图片链接，同时保留旧 `/api/*` 接口供迁移期已有调用使用。旧 `GET /api/images` 支持 `page`、`page_size`（默认 24，最大 100）和 `q` 路径搜索，不传分页/搜索参数时仍返回全量以兼容旧调用，并返回 `id`/`url` 映射字段。删除只允许 `uploads/` 下的普通图片文件，拒绝路径穿越、目录和符号链接，并同步删除 SQLite 索引、缩略图和 WebP 缓存。租用/忘记密码时停止容器并删除状态目录中的 `auth.json` 即可重置为初始空密码。
 
 SQLite 索引默认位于 `data/images.db`，缩略图缓存位于 `data/thumbnails/`，WebP 缓存位于 `data/webp/`（均随现有 `/opt/work/data` bind mount 持久化，可用上表环境变量覆盖）；启动时对账 `uploads/`，图片原文件仍只保存在 `uploads/`。
 

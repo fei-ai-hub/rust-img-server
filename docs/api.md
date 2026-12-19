@@ -6,9 +6,10 @@
 
 | 分类 | 路径 | 源站缓存头 | CDN 要求 |
 | --- | --- | --- | --- |
-| 管理/会话/上传/缩略图 API | `/api/*`（`/api/images`、`/api/images/*path`、`/api/upload`、`/api/thumbnail`、`/api/session*`） | `private, no-store` | **不缓存 / 绕过缓存** |
+| 管理/会话/上传/缩略图 API（v2 + 旧版） | `/api/*`（`/api/v2/images*`、`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*`） | `private, no-store` | **不缓存 / 绕过缓存** |
 | 兼容别名 | `POST /upload`（同 `/api/upload`）；`GET /thumbnail?path=...`（`307` 到 `/api/thumbnail?path=...`）；`/thumbnails/*path`（`404`） | `no-store` | 不缓存 |
-| 公开图片 | `GET /uploads/*path` | `public, max-age=31536000, immutable`；`Vary: Accept` | 可长缓存，需区分 `Accept` |
+| 新公开图片 | `GET /i/{id}`（无扩展名，按 `Accept` 协商 WebP/原图） | `public, max-age=31536000, immutable`；`Vary: Accept` | 可长缓存，需区分 `Accept` |
+| 旧公开图片（迁移期） | `GET /uploads/*path` | `public, max-age=31536000, immutable`；固定原图、无 `Vary` | 可长缓存，迁移完成后移除 |
 | Web 静态资源 | `/`、`/assets/app.css`、`/assets/app.js` | `no-cache` | `/` 遵循源站或部署后清理；`/assets/*` 按含 `?v=` 完整 URL 缓存 |
 | 健康检查 | `/healthz`、`/readyz` | `no-store` | 不缓存 |
 
@@ -17,13 +18,13 @@
 
 ## 鉴权
 
-- 管理 API 统一使用 `/api/*`：`POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...`，继续支持请求头 `Authorization: Bearer <UPLOAD_TOKEN>`，状态码和 `WWW-Authenticate: Bearer` 行为保持不变；同时支持 Web 会话 Cookie（详见“会话与账户”）。
-- 兼容别名：`POST /upload` 等价于 `POST /api/upload`（保留给已有脚本，新接入使用 `/api/upload`）；`GET /thumbnail?path=...` 返回 `307` 到 `/api/thumbnail?path=...`；旧 `/thumbnails/*path` 已移除（`404`）。
+- 新管理 API 使用 `/api/v2/images*`：`POST /api/v2/images`（二进制上传）、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`；旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结，二者都支持 `Authorization: Bearer <UPLOAD_TOKEN>` 和 Web 会话 Cookie（详见“会话与账户”）。
+- 兼容别名：`POST /upload` 等价于 `POST /api/upload`；`GET /thumbnail?path=...` 返回 `307` 到 `/api/thumbnail?path=...`；旧 `/thumbnails/*path` 已移除（`404`）。
 - 使用 Cookie 会话的 `POST`/`DELETE` 请求必须携带 `X-CSRF-Token: <csrf_token>`；Bearer token 请求不需要 CSRF。
 - 如果请求带有 `Authorization` 头，则只按 Bearer token 校验，不会回退到 Cookie 会话。
-- 会话处于 `must_change_password=true` 时，访问 `GET /api/images`、`DELETE /api/images/*path`、`POST /api/upload`（及 `/upload` 别名）返回 `403` 和 `{"error":"password_change_required"}`。
+- 会话处于 `must_change_password=true` 时，访问 `/api/*` 业务接口（含 `/api/v2/images*`、`GET /api/images`、`DELETE /api/images/*path`、`POST /api/upload` 及 `/upload` 别名）返回 `403` 和 `{"error":"password_change_required"}`。
 - 所有 `/api/*` 响应（含错误响应）均带 `Cache-Control: private, no-store`；`/healthz`、`/readyz` 带 `Cache-Control: no-store`。
-- `GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
+- `GET /i/{id}`、`GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
 - 元数据索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存默认 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存默认 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖）；这些文件不属于公开上传目录。
 
 
@@ -92,9 +93,44 @@ Web 管理界面使用账号密码登录，默认账号 `admin`，初始密码�
 
 ## 上传图片
 
-### `POST /api/upload`
+### `POST /api/v2/images`
 
-> 兼容别名：`POST /upload` 保留并共享同一处理器与鉴权逻辑，已有脚本可继续使用；新接入请使用 `/api/upload`。该接口属于动态管理 API，响应带 `Cache-Control: private, no-store`。
+新上传接口，接收**原始图片二进制 body**。
+
+请求头：
+
+```http
+Authorization: Bearer <token>
+Content-Type: image/png | image/jpeg | image/webp | image/gif
+```
+
+- 支持格式：`image/png`、`image/jpeg`（兼容 `image/jpg`）、`image/webp`、`image/gif`。
+- 请求体上限 **7 MiB**；超限 `413`；并发许可 8、排队 2 秒（`429`）、body 读取 30 秒超时（`408`）与旧上传一致。
+- 服务端校验实际图片格式与 `Content-Type` 一致且可解码，非法/不匹配返回 `400`，缺失或不支持的 `Content-Type` 返回 `415`。
+- 服务端使用本地时区生成 `YYYY/MM/DD` 目录，文件保存为 `uploads/YYYY/MM/DD/<id>.<ext>`，其中 `<id>` 是 32 位 hex 随机 UUID；数据库记录 MIME/宽高。
+
+成功响应 `201 Created`（`Cache-Control: private, no-store`）：
+
+```json
+{
+  "id": "77bf6b4110714b798b9b77259e3e1356",
+  "url": "/i/77bf6b4110714b798b9b77259e3e1356",
+  "thumbnail_url": "/api/v2/images/77bf6b4110714b798b9b77259e3e1356/thumbnail",
+  "path": "2026/12/19/77bf6b4110714b798b9b77259e3e1356.png",
+  "legacy_uri": "/uploads/2026/12/19/77bf6b4110714b798b9b77259e3e1356.png",
+  "content_type": "image/png",
+  "size": 12345,
+  "width": 800,
+  "height": 600,
+  "created_at": 1766000000
+}
+```
+
+错误响应：`400`（空 body、格式非法、与 Content-Type 不匹配）、`401`（鉴权失败）、`408 / 413 / 429`（同旧上传限制）、`415`（Content-Type 不支持/缺失）、`500`（落盘或索引失败）。
+
+### `POST /api/upload`（旧版兼容）
+
+> 迁移期保留，行为不变；新接入使用 `POST /api/v2/images`。兼容别名 `POST /upload` 保留并共享同一处理器。
 
 请求头：
 
@@ -137,33 +173,42 @@ Content-Type: application/json
 
 ## 读取图片
 
-### `GET /uploads/*path`
+### `GET /i/{id}`（新公开访问地址）
 
-公开接口，无需鉴权。`path` 相对于服务端 `uploads/` 目录。
+公开接口，无需鉴权。`id` 为数据库中的 32 位 hex 图片 ID（无扩展名 URL）。
 
 成功响应 `200 OK`：
 
-- 响应体为文件流，带 `Content-Length`
-- `Content-Type` 按扩展名映射：`png` → `image/png`，`webp` → `image/webp`，`jpg`/`jpeg` → `image/jpeg`，`gif` → `image/gif`，其他 → `application/octet-stream`
-- `X-Content-Type-Options: nosniff`
-- `Cache-Control: public, max-age=31536000, immutable`
+- 响应体为图片字节流，带 `Content-Length`
+- `Content-Type` 根据实际输出格式设置：
+  - 源图为 PNG/JPEG 且 `Accept` 显式包含 `image/webp`（`q > 0`）→ 懒生成并缓存 WebP，`Content-Type: image/webp`（质量 80，保留透明）
+  - 源图为 GIF → 原始 `image/gif`（不转 WebP，保留动图）
+  - 源图为 WebP → 原始 `image/webp`
+  - 其他/无显式 WebP 请求 → 原始文件字节与存储的 Content-Type
 - `Vary: Accept`
-- 内容协商：仅当请求 `Accept` 显式包含 `image/webp` 且 `q > 0`、源文件扩展名为 `png`/`jpg`/`jpeg` 时，返回懒生成并缓存的 WebP（`Content-Type: image/webp`，有损质量 80，保留透明通道）；未带 `Accept`、`Accept: */*`、`Accept: image/webp;q=0` 等请求始终返回原始文件字节和原始 `Content-Type`。GIF 不转换；已有 `.webp` 文件原样返回。WebP 转换或缓存写入失败时自动回退原文件。
-- 缩略图与 WebP 转换在阻塞线程池执行，总并发上限为 2。
+- `Cache-Control: public, max-age=31536000, immutable`
+- `X-Content-Type-Options: nosniff`
+- WebP 转换/缓存写入失败时自动回退原始文件；缩略图与 WebP 转换仍共享 `spawn_blocking` 和总并发上限 2
 
-错误响应：
+错误响应：`404`（ID 不存在/非法、文件不存在或非普通文件）。
 
-| 状态码 | 场景 |
-| --- | --- |
-| `404 Not Found` | 文件不存在、不是普通文件、路径包含 `..` 或 `ParentDir`/`RootDir`/`Prefix` 非法路径组件 |
+### `GET /uploads/*path`（旧版兼容，迁移期保留）
 
-`404` 响应为 `text/plain; charset=utf-8`，同样带 `X-Content-Type-Options: nosniff`。
+公开接口，无需鉴权；`path` 相对于服务端 `uploads/` 目录。**旧接口已降级为只返回原图字节**：不做 WebP 转换、不发送 `Vary: Accept`；`Content-Type` 按扩展名映射（`png`→`image/png`、`webp`→`image/webp`、`jpg`/`jpeg`→`image/jpeg`、`gif`→`image/gif`）。
+
+响应带 `Content-Length`、`X-Content-Type-Options: nosniff`、`Cache-Control: public, max-age=31536000, immutable`。路径包含 `..` 或非法组件、文件不存在/非普通文件返回 `404`（`text/plain; charset=utf-8`，带 `nosniff`）。
+
+旧 `/uploads/*path` 在迁移完成后移除；新链接统一使用 `/i/{id}`。
 
 ## 读取缩略图
 
-### `GET /api/thumbnail?path=<urlencoded>`
+### `GET /api/v2/images/{id}/thumbnail`
 
-需要 `Authorization: Bearer <token>` 或有效会话 Cookie；`path` 为 `uploads/` 下的相对图片路径（URL 编码，例如 `2026%2F12%2F18%2Fxxx.png`）。使用无图片扩展名的查询参数路径，避免 CDN/反向代理把受鉴权缩略图当作静态图片缓存；旧的 `/thumbnail?path=...` 返回 `307` 到本接口，`/thumbnails/*path` 已移除（`404`）。首次访问时解码原图并按需生成 JPEG 缩略图（缩放至最长边 480px，质量 75，透明背景合成白底），缓存到 `data/thumbnails/`，源文件修改时间更新后重新生成。
+需要 `Authorization: Bearer <token>` 或有效会话 Cookie；按图片 ID 读取 480px JPEG 缩略图（最长边 480px，质量 75，透明背景合成白底，缓存 `data/thumbnails/`，源图修改后重建）。响应 `Content-Type: image/jpeg`、`Cache-Control: private, no-store`；ID 不存在返回 `404`。
+
+### `GET /api/thumbnail?path=<urlencoded>`（旧版兼容，迁移期保留）
+
+需要 `Authorization: Bearer <token>` 或有效会话 Cookie；`path` 为 `uploads/` 下的相对图片路径（URL 编码）。行为同旧缩略图接口，响应 `Content-Type: image/jpeg`、`Cache-Control: private, no-store`；旧 `/thumbnail?path=...` 返回 `307` 到本接口，`/thumbnails/*path` 已移除（`404`）。
 
 成功响应 `200 OK`：
 
@@ -199,9 +244,44 @@ Content-Type: application/json
 
 ## 管理图片
 
-### `GET /api/images`
+### `GET /api/v2/images`
 
-需要 `Authorization: Bearer <token>` 或有效会话 Cookie；通过 SQLite 索引返回 `uploads/` 下的图片列表（只包含 png/webp/jpg/jpeg/gif 普通文件，忽略符号链接和非图片文件），按修改时间倒序、路径升序排序；`uploads/` 目录不存在时返回空列表。
+需要 `Authorization: Bearer <token>` 或有效会话 Cookie；通过 SQLite 返回图片分页列表。查询参数：`page`（默认 1）、`page_size`（默认 24，最大 100）、`q`（匹配 `path` 或 `id` 子串，`%`/`_` 按字面量处理）。v2 列表固定分页语义，不保留无参全量返回。
+
+成功响应 `200 OK`：
+
+```json
+{
+  "items": [
+    {
+      "id": "77bf6b4110714b798b9b77259e3e1356",
+      "url": "/i/77bf6b4110714b798b9b77259e3e1356",
+      "thumbnail_url": "/api/v2/images/77bf6b4110714b798b9b77259e3e1356/thumbnail",
+      "path": "2026/12/19/77bf6b4110714b798b9b77259e3e1356.png",
+      "legacy_uri": "/uploads/2026/12/19/77bf6b4110714b798b9b77259e3e1356.png",
+      "content_type": "image/png",
+      "size": 12345,
+      "width": 800,
+      "height": 600,
+      "created_at": 1766000000
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "page_size": 24,
+  "total_pages": 1
+}
+```
+
+错误响应：`400`（分页参数非法）、`401`（鉴权失败）、`500`（索引失败）。
+
+### `DELETE /api/v2/images/{id}`
+
+需要 `Authorization: Bearer <token>` 或有效会话 Cookie（Cookie 会话需 `X-CSRF-Token`）。按 ID 删除原图、SQLite 记录、缩略图与 WebP 缓存并清理空日期目录；成功 `204 No Content`；ID 不存在或文件缺失 `404`；鉴权失败 `401`；删除失败 `500`。
+
+### `GET /api/images`（旧版兼容，迁移期保留）
+
+需要 `Authorization: Bearer <token>` 或有效会话 Cookie；通过 SQLite 索引返回 `uploads/` 下的图片列表（只包含 png/webp/jpg/jpeg/gif 普通文件，忽略符号链接和非图片文件），按修改时间倒序、路径升序排序；`uploads/` 目录不存在时返回空列表。迁移期响应项新增 `id`、`url`（新 `/i/{id}` 地址）字段，原 `path`/`uri`/`thumbnail_uri` 保持不变。
 
 查询参数（均可选）：
 
@@ -220,8 +300,10 @@ Content-Type: application/json
 {
   "items": [
     {
+      "id": "5f0c2a5e6e0a4a0d9c7a0a0b0c0d0e0f",
       "path": "2026/12/18/5f0c2a5e-6e0a-4a0d-9c7a-0a0b0c0d0e0f.png",
       "uri": "/uploads/2026/12/18/5f0c2a5e-6e0a-4a0d-9c7a-0a0b0c0d0e0f.png",
+      "url": "/i/5f0c2a5e6e0a4a0d9c7a0a0b0c0d0e0f",
       "thumbnail_uri": "/api/thumbnail?path=2026%2F12%2F18%2F5f0c2a5e-6e0a-4a0d-9c7a-0a0b0c0d0e0f.png",
       "size": 12345,
       "modified": 1766000000
@@ -238,7 +320,7 @@ Content-Type: application/json
 - `modified` 为文件修改时间（Unix 秒）；无法读取时为 `0`。
 - 错误响应：`400 Bad Request`（分页参数非法）、`401 Unauthorized`（鉴权失败）、`500 Internal Server Error`（索引查询失败）。
 
-### `DELETE /api/images/*path`
+### `DELETE /api/images/*path`（旧版兼容，迁移期保留）
 
 需要 `Authorization: Bearer <token>` 或有效会话 Cookie（Cookie 会话需 `X-CSRF-Token`）。`path` 为 `uploads/` 下的相对路径（例如 `2026/12/18/xxx.png`），只允许删除受支持的普通图片文件：
 

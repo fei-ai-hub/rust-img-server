@@ -120,8 +120,9 @@ docker compose start rust-img-server
 
 | 分类 | 路径 | 源站缓存头 | CDN 要求 |
 | --- | --- | --- | --- |
-| 管理/鉴权/上传/缩略图 API | `/api/*` | `private, no-store` | **不缓存 / 绕过缓存** |
-| 公开图片资源 | `/uploads/*path` | `public, max-age=31536000, immutable`；`Vary: Accept` | 可长缓存，需按 `Accept` 区分 WebP/原图 |
+| 管理/鉴权/上传/缩略图 API（含 v2） | `/api/*` | `private, no-store` | **不缓存 / 绕过缓存** |
+| 新公开图片 | `/i/{id}` | `public, max-age=31536000, immutable`；`Vary: Accept` | 可长缓存，需按 `Accept` 区分 WebP/原图 |
+| 旧公开图片（迁移期） | `/uploads/*path` | `public, max-age=31536000, immutable`（固定原图，无 `Vary`） | 可长缓存，迁移后移除 |
 | Web 静态资源 | `/`、`/assets/*` | `no-cache` | `/assets/*` 按含 `?v=` 的完整 URL 缓存；`/` 遵循源站或部署后清理 |
 | 健康检查 | `/healthz`、`/readyz` | `no-store` | 不缓存 |
 
@@ -129,6 +130,7 @@ docker compose start rust-img-server
 - 必须在 CDN 控制台配置 `/api/*` 不缓存，不能只依赖源站 `Cache-Control`。如果 CDN 开启“忽略源站 Cache-Control / 缓存全部 200”，已鉴权的 `/api/images`、`/api/thumbnail` 响应可能被边缘缓存并泄露给未鉴权访问。
 - 排查时注意区分：`EO-Cache-Status` 是 EdgeOne 缓存状态，`X-Cache` 往往来自 Nginx/OpenResty 反代缓存；`EO-Cache-Status: MISS` 同时出现 `X-Cache: HIT` 基本可确定存在上游反代缓存。
 - EdgeOne 推荐规则、旧路径迁移和自检命令见 [docs/cdn.md](cdn.md)；每次发布后确认 `/` 已刷新到新的 `?v=` 静态资源版本。
+- 升级到 v2 版本时启动会对现有 `data/images.db` 自动执行增量列迁移/回填（`id`/`mime`/宽高），升级前仍按流程备份 `uploads` 与 `data`；旧 `/uploads/*path` 在迁移期只返回原图字节，旧接口需等业务迁移完成后再移除。
 
 ## 8. 健康检查与排障
 

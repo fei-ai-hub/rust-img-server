@@ -36,12 +36,10 @@ UPLOAD_TOKEN=secret cargo run --bin img-server
 
 ## 接口契约
 
-- 管理/鉴权/动态接口统一在 `/api/*`（`POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...`、`/api/session*`），全部强制 `Cache-Control: private, no-store`；CDN 必须对 `/api/*` 不缓存，详见 `docs/cdn.md`。
-- `POST /api/upload`（旧 `POST /upload` 兼容别名），`Authorization: Bearer <UPLOAD_TOKEN>`，JSON：
-  `{"base64_img":"data:image/png;base64,..."}`
-  支持 png / webp / jpg / jpeg / gif；写 `uploads/YYYY/MM/DD/<uuid>.<ext>`，返回 `{"uri":"/uploads/..."}`。
-- `GET /api/thumbnail?path=<urlencoded>` 受鉴权保护；旧 `GET /thumbnail?path=...` 返回 `307` 到 `/api/thumbnail`，旧 `/thumbnails/*path` 已移除。
-- `GET /uploads/*path` 公开、无鉴权，从工作目录下的 `uploads/` 读取；流式返回，按扩展名设置 `Content-Type` 并带 `X-Content-Type-Options: nosniff`、`Vary: Accept`，可被 CDN 长缓存。
+- 管理/鉴权/动态接口统一在 `/api/*`，全部强制 `Cache-Control: private, no-store`；CDN 必须对 `/api/*` 不缓存，详见 `docs/cdn.md`。
+- 新接口：`POST /api/v2/images` 接收原始二进制图片（`Content-Type: image/png|jpeg|webp|gif`，≤ 7 MiB，校验格式/宽高），返回 201 `{id,url:"/i/{id}",thumbnail_url,path,legacy_uri,content_type,size,width,height,created_at}`；`GET /api/v2/images` 分页/搜索；`DELETE /api/v2/images/{id}`；`GET /api/v2/images/{id}/thumbnail` 受鉴权缩略图。
+- 新公开访问 `GET /i/{id}`（无扩展名）：png/jpeg 且 `Accept` 显式含 `image/webp` q>0 时懒生成缓存 WebP，否则返回原图（GIF/WebP 不转换）；响应带 `Vary: Accept` 和公开长缓存。
+- 旧接口迁移期保留：`POST /api/upload` 与 `/upload` base64 JSON 上传返回 `{"uri":"/uploads/..."}`；`GET /api/images` 额外返回 `id`/`url` 映射；`GET /uploads/*path` 降级为只返回原图字节、无 `Vary`；旧 `/api/thumbnail`、`/thumbnail` 307 兼容；旧 `/thumbnails/*path` 已移除。
 - `GET /healthz`、`GET /readyz` 公开，返回 `{"status":"ok"}` / `{"status":"ready"}` 并带 `Cache-Control: no-store`，Compose healthcheck 使用 `/readyz`。
 - 失败语义：未带/错 token → `401`（带 `WWW-Authenticate: Bearer`）；JSON 非法或类型不支持 → `400`；请求体超 10 MiB 或图片超 7 MiB → `413`；上传 body 读取超 30 秒 → `408`；上传并发已满且排队 2 秒 → `429`（带 `Retry-After: 1`）。
 
