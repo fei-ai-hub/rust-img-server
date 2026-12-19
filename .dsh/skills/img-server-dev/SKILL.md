@@ -8,7 +8,7 @@ description: Build, run, test, and smoke-test rust-img-server — a modular Rust
 ## 工程形态
 
 - 仓库：`fei-ai-hub/rust-img-server`，默认分支 `main`。
-- 单 binary：入口 `src/main.rs` 只保留启动与路由组装；业务拆分在 `http.rs`、`auth.rs`、`media.rs`、`uploads.rs`、`public_images.rs`、`api.rs`，测试在各模块 `#[cfg(test)] mod tests`，共享夹具在 `test_support.rs`。Rust 2021。
+- 单 binary：入口 `src/main.rs` 只保留启动与路由组装；业务拆分在 `http.rs`、`auth.rs`、`api_keys.rs`、`media.rs`、`uploads.rs`、`public_images.rs`、`api.rs`，测试在各模块 `#[cfg(test)] mod tests`，共享夹具在 `test_support.rs`。Rust 2021。
 - 依赖刻意偏旧：`axum 0.3`、`hyper 0.14`、`base64 0.13`、`uuid 0.8`、`tokio 1`。
 - 工具链由 `rust-toolchain.toml` 固定（当前 1.99.0），CI 用 rustup 按它安装。
 - 启动要求 `UPLOAD_TOKEN` 或 `UPLOAD_TOKEN_FILE`（文件优先），缺失/空白/非可打印 ASCII 直接 stderr 报错并 `exit(1)`。
@@ -38,6 +38,7 @@ UPLOAD_TOKEN=secret cargo run --bin img-server
 
 - 管理/鉴权/动态接口统一在 `/api/*`，全部强制 `Cache-Control: private, no-store`；CDN 必须对 `/api/*` 不缓存，详见 `docs/cdn.md`。
 - 新接口：`POST /api/v2/images` 接收原始二进制图片（`Content-Type: image/png|jpeg|webp|gif`，≤ 7 MiB，校验格式/宽高），返回 201 `{id,url:"/i/{id}",thumbnail_url,path,legacy_uri,content_type,size,width,height,created_at}`；`GET /api/v2/images` 分页/搜索；`DELETE /api/v2/images/{id}`；`GET /api/v2/images/{id}/thumbnail` 受鉴权缩略图。
+- API Key：`GET/POST /api/v2/api-keys`、`POST /api/v2/api-keys/{id}/revoke`、`DELETE /api/v2/api-keys/{id}` 仅管理员会话 Cookie + CSRF（拒绝 `Authorization`）；创建返回一次性明文 `ris_`+64hex，支持 90/180/360 天、永不过期、自定义 1–3650 天；列表显示过期/状态/最近使用时间（60s 持久化节流）；状态存 `data/api_keys.json`（`RUST_IMG_SERVER_API_KEYS_FILE` 覆盖，`0600`，只存 SHA-256 哈希）。Bearer 可用静态 `UPLOAD_TOKEN` 或有效 API Key，过期/撤销/无效返回 401 + `WWW-Authenticate: Bearer`。
 - 新公开访问：`GET /i/{id}`（无扩展名，统一入口）按源图格式与 `Accept` 返回 `302`（`Cache-Control: no-store`、无 `Vary`）：png/jpeg 支持 WebP 跳 `.webp`，否则跳 `.png`/`.jpg`；已有 WebP 跳 `.webp`；GIF 跳 `.gif`。`GET /i/{id}.{ext}` 仅支持 `webp`/`png`/`jpg`/`jpeg`/`gif`：`.webp` 懒生成缓存 WebP（失败回退原图与原 MIME；GIF 返回 406），其他后缀严格匹配源格式否则 404；`200` 响应公开长缓存且无 `Vary`。
 - 旧接口迁移期保留：`POST /api/upload` 与 `/upload` base64 JSON 上传返回 `{"uri":"/uploads/..."}`；`GET /api/images` 额外返回 `id`/`url` 映射；`GET /uploads/*path` 降级为只返回原图字节、无 `Vary`；旧 `/api/thumbnail`、`/thumbnail` 307 兼容；旧 `/thumbnails/*path` 已移除。
 - `GET /healthz`、`GET /readyz` 公开，返回 `{"status":"ok"}` / `{"status":"ready"}` 并带 `Cache-Control: no-store`，Compose healthcheck 使用 `/readyz`。

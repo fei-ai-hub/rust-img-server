@@ -13,6 +13,7 @@ description: Review checklist for rust-img-server changes — auth boundary, pat
 - token 比较是否保持常量时间；日志、错误响应、返回体里不得出现 token。
 - `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/healthz`、`/readyz` 设计上公开，不要误加鉴权；但也别把敏感文件放进 `uploads/`。所有 `/api/*` 响应必须带 `Cache-Control: private, no-store`，`/healthz`/`/readyz` 带 `no-store`；CDN 必须绕过 `/api/*`（见 `docs/cdn.md`）。`/i/{id}` 返回 `302 + no-store`（无 `Vary`），`/i/{id}.{ext}` 返回 `200 + immutable`（无 `Vary`），旧 `/uploads/*path` 迁移期固定原图且无 `Vary`。
 - `UPLOAD_TOKEN` / `UPLOAD_TOKEN_FILE` 仍是启动 fail-fast 吗？空白 token 应拒绝。
+- API Key：只存 SHA-256 哈希与前缀，创建响应和前端一次性显示外不得出现完整 Key/哈希；过期/撤销/无效 Key 返回 401 + `WWW-Authenticate: Bearer`；`/api/v2/api-keys*` 是否只接受管理员会话 Cookie + CSRF、拒绝 Bearer/未改密会话？最近使用时间是否只在成功鉴权后更新并按 60 秒节流？`data/api_keys.json` 是否 `0600`、损坏启动失败？
 
 ## 2. 路径与文件
 

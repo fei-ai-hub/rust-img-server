@@ -4,7 +4,7 @@
 
 - Docker Engine + Docker Compose v2
 - 能访问 `ghcr.io/fei-ai-hub/rust-img-server`（GHCR Public，无需登录）
-- 生产数据目录，例如 `/srv/rust-img-server/uploads`（图片原文件）和 `/srv/rust-img-server/data`（账号状态 `auth.json`、SQLite 索引 `images.db`、缩略图缓存 `thumbnails/`、WebP 缓存 `webp/`，不能放在公开的 uploads 下），容器内 UID/GID 为 `1000:1000`
+- 生产数据目录，例如 `/srv/rust-img-server/uploads`（图片原文件）和 `/srv/rust-img-server/data`（账号状态 `auth.json`、API Key 状态 `api_keys.json`、SQLite 索引 `images.db`、缩略图缓存 `thumbnails/`、WebP 缓存 `webp/`，不能放在公开的 uploads 下），容器内 UID/GID 为 `1000:1000`
 - 可打印 ASCII 的 `UPLOAD_TOKEN`（建议 `openssl rand -hex 32` 生成），或通过 `UPLOAD_TOKEN_FILE` 注入
 
 生产节点**只拉取已发布镜像**，不允许 `git clone`、`docker build`、`docker compose build`、`docker compose up --build` 或调用项目构建脚本。镜像拉取失败（401/403、tag 不存在、架构不匹配、网络失败等）时停止部署并原样报告错误，不得改用本地构建、其他 registry、`latest` 或旧镜像绕过。
@@ -57,8 +57,9 @@ token 仅允许可打印 ASCII，缺失、空白或含控制字符时服务启�
 | `RUST_IMG_SERVER_DB_FILE` | SQLite 元数据索引文件 | `data/images.db` |
 | `RUST_IMG_SERVER_THUMB_DIR` | JPEG 缩略图缓存目录 | `data/thumbnails` |
 | `RUST_IMG_SERVER_WEBP_DIR` | 原图 WebP 缓存目录 | `data/webp` |
+| `RUST_IMG_SERVER_API_KEYS_FILE` | API Key 状态文件（只存哈希、过期/最近使用时间，`0600`） | `data/api_keys.json` |
 
-生产部署无需修改这三个变量；如覆盖，路径必须位于 `/opt/work/data` 挂载下且对 uid/gid `1000:1000` 可写。
+生产部署无需修改这些变量；如覆盖，路径必须位于 `/opt/work/data` 挂载下且对 uid/gid `1000:1000` 可写。API Key 通过 Web 管理界面「API Keys」面板创建和管理，明文只在创建时显示一次，状态文件 `data/api_keys.json` 随数据目录一起备份。
 
 ```dotenv
 # 生成：openssl rand -hex 32

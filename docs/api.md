@@ -6,7 +6,7 @@
 
 | 分类 | 路径 | 源站缓存头 | CDN 要求 |
 | --- | --- | --- | --- |
-| 管理/会话/上传/缩略图 API（v2 + 旧版） | `/api/*`（`/api/v2/images*`、`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*`） | `private, no-store` | **不缓存 / 绕过缓存** |
+| 管理/会话/上传/缩略图/API Key API（v2 + 旧版） | `/api/*`（`/api/v2/images*`、`/api/v2/api-keys*`、`/api/images*`、`/api/upload`、`/api/thumbnail`、`/api/session*`） | `private, no-store` | **不缓存 / 绕过缓存** |
 | 兼容别名 | `POST /upload`（同 `/api/upload`）；`GET /thumbnail?path=...`（`307` 到 `/api/thumbnail?path=...`）；`/thumbnails/*path`（`404`） | `no-store` | 不缓存 |
 | 公开图片统一入口（无后缀） | `GET /i/{id}`（`302` 重定向到带后缀 URL） | `no-store`（无 `Vary`） | 不缓存 |
 | 公开图片缓存目标（带后缀） | `GET /i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif` | `public, max-age=31536000, immutable`（无 `Vary`） | 可长缓存；无需请求头缓存键 |
@@ -19,14 +19,16 @@
 
 ## 鉴权
 
-- 新管理 API 使用 `/api/v2/images*`：`POST /api/v2/images`（二进制上传）、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`；旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结，二者都支持 `Authorization: Bearer <UPLOAD_TOKEN>` 和 Web 会话 Cookie（详见“会话与账户”）。
+- 新管理 API 使用 `/api/v2/images*`：`POST /api/v2/images`（二进制上传）、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`；旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结，二者都支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（详见“会话与账户”）。
+- Bearer token 可以是静态 `UPLOAD_TOKEN`/`UPLOAD_TOKEN_FILE`，也可以是 `/api/v2/api-keys` 创建的有效 API Key（格式 `ris_` + 64 位十六进制）；过期、已撤销、无效 Key 或非 Bearer 方案返回 `401` 并带 `WWW-Authenticate: Bearer`。API Key 与静态 token 拥有相同的业务接口权限。
+- `/api/v2/api-keys*` 只接受有效管理员会话 Cookie（`must_change_password=false`），非安全方法必须携带 `X-CSRF-Token`；带 `Authorization` 头或使用 Bearer/API Key 访问返回 `401`，未改密会话返回 `403 {"error":"password_change_required"}`。
 - 兼容别名：`POST /upload` 等价于 `POST /api/upload`；`GET /thumbnail?path=...` 返回 `307` 到 `/api/thumbnail?path=...`；旧 `/thumbnails/*path` 已移除（`404`）。
 - 使用 Cookie 会话的 `POST`/`DELETE` 请求必须携带 `X-CSRF-Token: <csrf_token>`；Bearer token 请求不需要 CSRF。
 - 如果请求带有 `Authorization` 头，则只按 Bearer token 校验，不会回退到 Cookie 会话。
 - 会话处于 `must_change_password=true` 时，访问 `/api/*` 业务接口（含 `/api/v2/images*`、`GET /api/images`、`DELETE /api/images/*path`、`POST /api/upload` 及 `/upload` 别名）返回 `403` 和 `{"error":"password_change_required"}`。
 - 所有 `/api/*` 响应（含错误响应）均带 `Cache-Control: private, no-store`；`/healthz`、`/readyz` 带 `Cache-Control: no-store`。
 - `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`GET /`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /healthz`、`GET /readyz` 无需鉴权。
-- 元数据索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存默认 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存默认 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖）；这些文件不属于公开上传目录。
+- 元数据索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存默认 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存默认 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖），API Key 状态默认 `data/api_keys.json`（`RUST_IMG_SERVER_API_KEYS_FILE` 覆盖，权限 `0600`）；这些文件不属于公开上传目录。
 
 
 ## 会话与账户
@@ -73,6 +75,76 @@ Web 管理界面使用账号密码登录，默认账号 `admin`，初始密码�
 ### `DELETE /api/session`
 
 需要会话 Cookie 和 `X-CSRF-Token`。删除当前会话，返回 `204 No Content` 并清除 Cookie（`Max-Age=0`）。
+
+## API Key 管理
+
+API Key 用于 `Authorization: Bearer <key>` 访问现有业务接口（上传、列表、删除、缩略图等），与静态 `UPLOAD_TOKEN` 权限相同。
+
+- 明文格式：`ris_` + 32 字节随机数的 64 位小写 hex（共 68 字符）。
+- 创建时明文只返回一次；服务端仅在 `data/api_keys.json` 保存 `prefix`（`ris_` + 前 8 位 hex）与 SHA-256 `key_hash`，不保存明文，日志/列表中不出现完整 Key。
+- 有效期选项：`expires_in_days = 90`、`180`、`360`、`null`（永不过期）、或自定义整数 `1..=3650`；`expires_at = created_at + days * 86400`（Unix 秒）。
+- 状态：`active`（有效）、`expired`（`expires_at <= now`）、`revoked`（已撤销，优先于过期）。
+- `last_used_at`：每次 API Key 鉴权成功后更新；为减少写入，每个 Key 最多每 60 秒持久化一次（从未使用为 `null`）。
+- 所有接口需要管理员会话 Cookie；非安全方法（`POST`/`DELETE`）需 `X-CSRF-Token`；Bearer/API Key 不能管理 Key。
+
+API Key item 结构：
+
+```json
+{
+  "id": "77bf6b4110714b798b9b77259e3e1356",
+  "name": "上传脚本",
+  "prefix": "ris_1a2b3c4d",
+  "created_at": 1766000000,
+  "expires_at": 1773776000,
+  "last_used_at": null,
+  "revoked_at": null,
+  "status": "active"
+}
+```
+
+### `GET /api/v2/api-keys`
+
+返回全部 Key（按 `created_at` 倒序、`id` 升序），不返回 `key`/`key_hash`：
+
+```json
+{"items": [{"id": "77bf6b4110714b798b9b77259e3e1356", "name": "上传脚本", "prefix": "ris_1a2b3c4d", "created_at": 1766000000, "expires_at": 1773776000, "last_used_at": null, "revoked_at": null, "status": "active"}]}
+```
+
+### `POST /api/v2/api-keys`
+
+请求体：
+
+```json
+{"name": "上传脚本", "expires_in_days": 90}
+```
+
+- `name`：trim 后 1–64 个 Unicode 字符，拒绝控制字符；必填。
+- `expires_in_days`：`null`（永不过期）或 `1..=3650` 的整数；其他/缺失/未知字段返回 `400`。
+- 成功 `201 Created`，返回 item 及仅此一次的明文 `key`：
+
+```json
+{
+  "item": {
+    "id": "77bf6b4110714b798b9b77259e3e1356",
+    "name": "上传脚本",
+    "prefix": "ris_1a2b3c4d",
+    "created_at": 1766000000,
+    "expires_at": 1773776000,
+    "last_used_at": null,
+    "revoked_at": null,
+    "status": "active"
+  },
+  "key": "ris_<64位hex>"
+}
+```
+
+### `POST /api/v2/api-keys/{id}/revoke`
+
+设置 `revoked_at`，支持幂等（已撤销时保持原撤销时间）；成功 `200 OK` 返回 item；未知 `id` 返回 `404`。
+
+### `DELETE /api/v2/api-keys/{id}`
+
+永久删除记录；成功 `204 No Content`；未知 `id` 返回 `404`。
 
 ## 健康检查
 

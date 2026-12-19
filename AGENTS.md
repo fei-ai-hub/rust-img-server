@@ -15,8 +15,8 @@
 - 版本：`v1.8.0`。版本号来源为 `Cargo.toml`，发布前必须与 `README.md`、`AGENTS.md`、`Dockerfile`、`Makefile`、`compose.yaml`、`compose.dev.yaml`、`docs/operations.md` 保持一致并用 `scripts/check_release_version.py` 校验。
 - 文档：`README.md`、`docs/design.md`、`docs/api.md`、`docs/operations.md`、`docs/cdn.md`、`RELEASING.md`。
 - Web 管理界面：`web/index.html`、`web/app.css`、`web/app.js` 通过 `include_str!` 内嵌到二进制，浏览器访问 `/` 使用账号密码登录（默认 `admin`，初始密码为空，首次登录强制改密，8–128 字符）后可分页/搜索浏览图片、复制链接、上传和删除图片。账号状态保存在 `data/auth.json`（由 `RUST_IMG_SERVER_AUTH_FILE` 覆盖，不能放到公开的 `uploads/`）。
-- 元数据与缓存：SQLite 索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖），均位于 `/opt/work/data` bind mount 内，不能放进公开 `uploads/`；原图仍保存在 `uploads/`。`GET /api/images` 支持 `page`/`page_size`（默认 24，最大 100）/`q`，无分页/搜索参数保持旧全量返回兼容，并返回 `id`/`url` 映射字段。
-- API 命名与缓存分类：新管理接口为 `/api/v2/images`（`GET` 分页/搜索、`POST` 二进制上传、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`）；旧 `/api/upload`、`/api/images*`、`/api/thumbnail` 迁移期保留冻结；全部位于 `/api/*` 并由 `api_router()` 强制 `Cache-Control: private, no-store`。新公开访问为 `GET /i/{id}`（无扩展名，按源图格式与 `Accept` 返回 `302` 到带后缀 URL，`Cache-Control: no-store`、无 `Vary`）与 `GET /i/{id}.{ext}`（带后缀 `webp`/`png`/`jpg`/`jpeg`/`gif`，公开长缓存且无 `Vary`）；`/i/*` 无需新增 EdgeOne 规则（免费版按 URL 可缓存），但若站点有“强制缓存 200”规则则必须保留 `/api/*`、`/thumbnail` 不缓存规则；旧 `/uploads/*path` 迁移期仅返回原图字节（无 WebP、无 `Vary`）；`/healthz`、`/readyz` 用 `no-store`；完整 CDN 规则见 `docs/cdn.md`。
+- 元数据与缓存：SQLite 索引默认 `data/images.db`（`RUST_IMG_SERVER_DB_FILE` 覆盖），缩略图缓存 `data/thumbnails/`（`RUST_IMG_SERVER_THUMB_DIR` 覆盖），WebP 缓存 `data/webp/`（`RUST_IMG_SERVER_WEBP_DIR` 覆盖），API Key 状态默认 `data/api_keys.json`（`RUST_IMG_SERVER_API_KEYS_FILE` 覆盖，只存 Key 哈希、权限 `0600`），均位于 `/opt/work/data` bind mount 内，不能放进公开 `uploads/`；原图仍保存在 `uploads/`。`GET /api/images` 支持 `page`/`page_size`（默认 24，最大 100）/`q`，无分页/搜索参数保持旧全量返回兼容，并返回 `id`/`url` 映射字段。
+- API 命名与缓存分类：新管理接口为 `/api/v2/images`（`GET` 分页/搜索、`POST` 二进制上传、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`）及 `/api/v2/api-keys`（`GET` 列表、`POST` 创建、`POST /api/v2/api-keys/{id}/revoke`、`DELETE /api/v2/api-keys/{id}`）；旧 `/api/upload`、`/api/images*`、`/api/thumbnail` 迁移期保留冻结；全部位于 `/api/*` 并由 `api_router()` 强制 `Cache-Control: private, no-store`。新公开访问为 `GET /i/{id}`（无扩展名，按源图格式与 `Accept` 返回 `302` 到带后缀 URL，`Cache-Control: no-store`、无 `Vary`）与 `GET /i/{id}.{ext}`（带后缀 `webp`/`png`/`jpg`/`jpeg`/`gif`，公开长缓存且无 `Vary`）；`/i/*` 无需新增 EdgeOne 规则（免费版按 URL 可缓存），但若站点有“强制缓存 200”规则则必须保留 `/api/*`、`/thumbnail` 不缓存规则；旧 `/uploads/*path` 迁移期仅返回原图字节（无 WebP、无 `Vary`）；`/healthz`、`/readyz` 用 `no-store`；完整 CDN 规则见 `docs/cdn.md`。
 - SQLite `images` 表包含 `id`（唯一）、`mime`、`width`、`height` 等列，旧库启动时自动增量迁移/回填；新上传使用 32 位 hex 随机 ID，公开统一入口 `/i/{id}` 不含扩展名，`/i/{id}.{ext}` 仅作带后缀缓存目标。
 - 工具链固定为 `rust-toolchain.toml` 的 `1.99.0`，`Cargo.lock` 必须提交。
 
@@ -35,7 +35,7 @@ cargo test --bin img-server
 
 - 本地运行必须在仓库根目录，`uploads/` 相对当前目录生成；启动必须提供 `UPLOAD_TOKEN` 或 `UPLOAD_TOKEN_FILE`。
 - 修复 bug 时先补能复现问题的测试。
-- 测试辅助 `MediaStore`/临时目录不得写入仓库 `uploads/`、`data/`；新增用例放在对应模块的 `#[cfg(test)] mod tests`（共享辅助放 `src/test_support.rs`），E2E 覆盖分页搜索、缩略图认证/缓存、无后缀重定向、带后缀缓存与删除清理。
+- 测试辅助 `MediaStore`/临时目录不得写入仓库 `uploads/`、`data/`；新增用例放在对应模块的 `#[cfg(test)] mod tests`（共享辅助放 `src/test_support.rs`），E2E 覆盖分页搜索、缩略图认证/缓存、无后缀重定向、带后缀缓存、API Key 生命周期与删除清理。
 - 不提交 `.env`、`uploads/`、`data/`、`target/` 或测试产物。
 
 ## 安全约定
@@ -49,7 +49,8 @@ cargo test --bin img-server
 - **启用 CDN 时必须关闭源站 Nginx/OpenResty 等反向代理缓存（`proxy_cache off`）**，只保留 CDN 一层缓存；反代层不得额外添加或覆盖 `Cache-Control`，避免清缓存失效、鉴权响应被反代缓存泄露以及旧输出缓存串用；完整规则见 `docs/cdn.md`。
 - 静态资源响应必须保留 `nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-cache` 和严格 CSP；前端不得引入内联脚本/样式、外部 CDN 或把服务端字符串拼进 `innerHTML`；浏览器只使用 `HttpOnly` + `SameSite=Strict` 会话 Cookie，非安全方法附带 `X-CSRF-Token`，不得在浏览器保存 `UPLOAD_TOKEN`。
 - 账户与密码：默认 `admin`、初始空密码、首次登录强制改密（8–128 字符）；密码使用 Argon2id + 随机盐，状态文件原子写入且 Unix 权限 `0600`，损坏时启动失败不得静默重置。登录失败限流；改密轮换并失效旧会话。`must_change_password=true` 的会话只能访问会话/改密/登出接口，其他受保护接口返回 `403 password_change_required`。
-- 双鉴权兼容：新 `POST /api/v2/images`、`GET /api/v2/images*`、`DELETE /api/v2/images/{id}` 与旧 `POST /api/upload`（及 `/upload` 别名）、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 同时支持现有 Bearer `UPLOAD_TOKEN` 和 Cookie 会话；带 `Authorization` 头时只按 Bearer 校验，不回退 Cookie；旧 Bearer 路径行为/状态码保持兼容。
+- 双鉴权兼容：新 `POST /api/v2/images`、`GET /api/v2/images*`、`DELETE /api/v2/images/{id}` 与旧 `POST /api/upload`（及 `/upload` 别名）、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 同时支持现有 Bearer `UPLOAD_TOKEN` 和 Cookie 会话；Bearer 还接受有效 API Key（`ris_` + 64 位 hex，服务端只存 SHA-256 哈希与前缀），过期/已撤销/无效 Key 返回 `401` 并带 `WWW-Authenticate: Bearer`；带 `Authorization` 头时只按 Bearer 校验，不回退 Cookie；旧 Bearer 路径行为/状态码保持兼容。
+- API Key 管理：`/api/v2/api-keys*` 只接受有效管理员会话 Cookie（`must_change_password=false`），非安全方法必须校验 `X-CSRF-Token`，拒绝 `Authorization` 头/Bearer；Key 创建时支持 90/180/360 天、永不过期、自定义 1–3650 天，明文只在创建响应返回一次，列表显示前缀、过期时间、状态与最近使用时间（每 Key 最多 60 秒持久化一次）；支持撤销与删除；状态文件 `data/api_keys.json` 原子写入 `0600`，损坏时启动失败。
 - 请求路径上禁止 `unwrap/expect`；畸形输入返回 4xx，建目录/写文件失败返回 500。
 - 保持上传上限：body ≤ 10 MiB、图片 ≤ 7 MiB、并发 ≤ 8、排队超时 2 秒（429）、body 读取超时 30 秒（408）。
 - 路径包含 `..` 或非法组件必须拒绝，避免路径穿越。

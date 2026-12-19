@@ -7,13 +7,14 @@
 - `POST /api/v2/images`：校验 `UPLOAD_TOKEN`/会话后接收原始二进制图片（`Content-Type` + body ≤ 7 MiB），校验格式/宽高并写入 `uploads/YYYY/MM/DD/<id>.<ext>`，同步写入 SQLite 索引，返回 `201` 与 `id`/`url: /i/{id}` 等元数据。
 - `GET /i/{id}`：公开无扩展名统一入口；按源图 MIME 与 `Accept` 返回 `302` 到带后缀 URL（`Cache-Control: no-store`、无 `Vary`）。带后缀 `GET /i/{id}.{ext}` 返回原图或懒生成缓存 WebP，公开长缓存且无 `Vary`，便于 CDN 按 URL 缓存（WebP 通过 `302 → /i/{id}.webp` 走 CDN）。
 - `GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail`：受鉴权保护的新版分页/搜索、删除与 JPEG 缩略图接口。
+- `/api/v2/api-keys`（`GET` 列表、`POST` 创建、`POST /api/v2/api-keys/{id}/revoke`、`DELETE /api/v2/api-keys/{id}`）：仅管理员会话 + CSRF 可管理的 API Key 生命周期接口。
 - 旧接口迁移期保留：`POST /api/upload` 与 `POST /upload`（base64 JSON）、`GET /uploads/*path`（降级为固定返回原图，不做 WebP 协商）、`GET /api/thumbnail?path=...`、`GET /api/images`（额外返回 `id`/`url` 映射）、`DELETE /api/images/*path`。
 - `GET /healthz`、`GET /readyz`：供 Compose healthcheck 和负载均衡探活。
 - `GET /`、`GET /assets/app.css`、`GET /assets/app.js`：内嵌的图片管理 Web 界面静态资源。
 - `GET /api/images`、`DELETE /api/images/*path`：旧版受保护列表/删除接口（迁移期保留，列表新增 `id`/`url` 映射，数据来自 SQLite 索引）。
 - `GET /api/session`、`POST /api/session`、`POST /api/session/password`、`DELETE /api/session`：账号密码登录、强制改密/主动改密、查询会话与登出。
 
-源码按职责拆分在 `src/`：`main.rs`（启动、配置与路由组装）、`http.rs`（响应辅助、静态资源与缓存层）、`auth.rs`（账号、密码、会话、CSRF、Bearer 提取器）、`media.rs`（SQLite 索引、`MediaStore`、缩略图/WebP 缓存）、`uploads.rs`（上传限制与处理）、`public_images.rs`（`/i/*` 与旧 `/uploads/*` 输出）、`api.rs`（管理 API 与路由）；单元测试位于各模块 `#[cfg(test)] mod tests`，共享测试夹具在 `test_support.rs`。
+源码按职责拆分在 `src/`：`main.rs`（启动、配置与路由组装）、`http.rs`（响应辅助、静态资源与缓存层）、`auth.rs`（账号、密码、会话、CSRF、Bearer 提取器）、`api_keys.rs`（API Key 存储、哈希、过期/撤销与最近使用时间）、`media.rs`（SQLite 索引、`MediaStore`、缩略图/WebP 缓存）、`uploads.rs`（上传限制与处理）、`public_images.rs`（`/i/*` 与旧 `/uploads/*` 输出）、`api.rs`（管理 API 与路由）；单元测试位于各模块 `#[cfg(test)] mod tests`，共享测试夹具在 `test_support.rs`。
 
 ## 架构
 
@@ -45,7 +46,7 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 - token 包装为 `TokenConfig`，通过 `AddExtensionLayer` 注入请求扩展。
 - `UploadAuth` 实现 `FromRequest`，仅接受 `Authorization: Bearer <token>`，使用手写常量时间比较；失败统一返回 `401` 并带 `WWW-Authenticate: Bearer`。该类型保留供 Bearer 兼容路径和既有测试使用。
 - `ApiAuth` 实现双鉴权：请求存在 `Authorization` 头时只校验 Bearer token（不回退 Cookie）；否则校验 `img_server_session` Cookie 会话，必须是已改密会话且非安全方法带正确 `X-CSRF-Token`。Bearer token 路径行为与之前一致。
-- 新 `/api/v2/*` 与旧 `/api/*` 管理接口统一按 `ApiAuth` 保护；`/upload`、`/thumbnail` 仅为旧兼容别名（其中 `/thumbnail` 返回 `307` 到 `/api/thumbnail`）。
+- 新 `/api/v2/*` 与旧 `/api/*` 管理接口统一按 `ApiAuth` 保护；Bearer 分支先按常量时间比较静态 `UPLOAD_TOKEN`，不匹配时查询 API Key 存储，接受未过期、未撤销的有效 Key；`AdminSession` 仅接受管理员会话 Cookie（拒绝 `Authorization` 头与 `must_change_password=true`，非安全方法校验 CSRF），用于 `/api/v2/api-keys*`。`/upload`、`/thumbnail` 仅为旧兼容别名（其中 `/thumbnail` 返回 `307` 到 `/api/thumbnail`）。
 - `GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 不挂鉴权；`/healthz`、`/readyz` 响应 `Cache-Control: no-store`。
 
 ## 上传流程与资源限制
@@ -67,6 +68,15 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 - 启动时扫描 `uploads/` 增量对账：忽略符号链接、非支持图片、非法路径，补齐缺失的 `id`（标准旧 UUID 文件名去连字符，其他文件名生成随机 32 位 hex UUID，冲突时重新生成）、MIME 和宽高，插入/更新变化项并删除已不存在记录。旧上传/新上传成功落盘后写入完整索引；删除成功删除文件后清理索引行与缩略图/WebP 缓存。
 - 旧 `GET /api/images` 带 `page`/`page_size`/`q` 时执行 SQL 分页和路径搜索，不带参数时走旧的全量查询；响应项新增 `id`、`url` 映射字段并保留 `path`/`uri`/`thumbnail_uri`。新 `GET /api/v2/images` 固定分页/搜索（默认每页 24、最大 100），`q` 同时匹配 `path` 或 `id`。
 - 元数据接口失败返回 `500`；启动阶段无法创建/打开/初始化 DB 或目录时 stderr 报错并以退出码 1 终止。
+
+## API Key 管理与存储
+
+- 状态文件默认 `data/api_keys.json`（可用 `RUST_IMG_SERVER_API_KEYS_FILE` 覆盖），位于 `/opt/work/data` 内，Unix 权限 `0600`，与 `auth.json` 一样采用同目录临时文件 + rename 原子写入；文件缺失为空，JSON/字段非法启动失败。
+- JSON 保存 `keys` 数组：`id`（32 位 hex）、`name`（trim 后 1–64 字符）、`prefix`（`ris_` + 前 8 位 hex）、`key_hash`（完整明文 Key 的 SHA-256 hex）、`created_at`、`expires_at`（可空）、`last_used_at`（可空）、`revoked_at`（可空）。
+- 创建时生成 `ris_` + 32 字节随机数 64 位 hex（共 68 字符），明文仅在创建响应返回一次；列表/错误/日志均不输出完整 Key 或哈希。
+- 有效期支持 `90`/`180`/`360` 天、`null` 永不过期、自定义 `1..=3650` 天；`expires_at = created_at + days * 86400`。状态动态计算：已撤销优先，其次 `expires_at <= now` 为过期，否则有效。
+- 成功 Bearer 鉴权后更新 `last_used_at`，每个 Key 最多每 60 秒持久化一次；写失败只记录 stderr，不阻断当前请求；无效/过期/撤销 Key 不更新使用时间。
+- 管理面板位于 Web 管理界面「API Keys」，展示名称、前缀、创建时间、过期时间、最近使用时间、状态，支持创建（含一次清明文显示/复制）、撤销与删除。
 
 ## 缩略图与带后缀图片输出
 
@@ -103,7 +113,7 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 
 - `/healthz` 返回 `{"status":"ok"}`，`/readyz` 返回 `{"status":"ready"}`，Compose healthcheck 使用 `/readyz`。
 - 日志使用 `env_logger`/stderr；上传失败错误只记录路径与错误原因，不记录 token。
-- 接口缓存分类：`/api/*`（含 `/api/v2/*`）为禁止共享缓存的动态/受保护 API（`private, no-store`）；`/i/{id}` 为不缓存的 `302` 重定向（`no-store`，无 `Vary`），`/i/{id}.{ext}` 为可 CDN 按 URL 缓存的公开图片（`immutable`，无 `Vary`）；旧 `/uploads/*path` 迁移期固定返回原图；`/healthz`、`/readyz` 为 `no-store` 运维探活；`/` 与 `/assets/*` 为源站 `no-cache` 的 Web 静态资源。CDN 配置规范见 `docs/cdn.md`；使用 CDN 时源站 Nginx/OpenResty 反代必须关闭 `proxy_cache`，只保留 CDN 单层缓存。
+- 接口缓存分类：`/api/*`（含 `/api/v2/*`、`/api/v2/api-keys*`）为禁止共享缓存的动态/受保护 API（`private, no-store`）；`/i/{id}` 为不缓存的 `302` 重定向（`no-store`，无 `Vary`），`/i/{id}.{ext}` 为可 CDN 按 URL 缓存的公开图片（`immutable`，无 `Vary`）；旧 `/uploads/*path` 迁移期固定返回原图；`/healthz`、`/readyz` 为 `no-store` 运维探活；`/` 与 `/assets/*` 为源站 `no-cache` 的 Web 静态资源。CDN 配置规范见 `docs/cdn.md`；使用 CDN 时源站 Nginx/OpenResty 反代必须关闭 `proxy_cache`，只保留 CDN 单层缓存。
 - 尚未实现 Prometheus `/metrics`、结构化 JSON 日志、请求 ID；这些作为后续可观测性改进项。
 
 ## 容器与部署设计

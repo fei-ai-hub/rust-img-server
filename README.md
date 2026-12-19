@@ -19,6 +19,7 @@
 | `UPLOAD_TOKEN` | 接口 Bearer 鉴权 token，必填；仅允许可打印 ASCII，缺失/空白时启动失败 | 无 |
 | `UPLOAD_TOKEN_FILE` | 从文件读取接口 token；设置后优先于 `UPLOAD_TOKEN` | 无 |
 | `RUST_IMG_SERVER_AUTH_FILE` | 账号状态文件（保存 Argon2id 密码哈希），不能放在公开的 `uploads/` 下 | `data/auth.json` |
+| `RUST_IMG_SERVER_API_KEYS_FILE` | API Key 状态文件（保存 Key 哈希、过期/撤销/最近使用时间，权限 `0600`），不能放在公开的 `uploads/` 下 | `data/api_keys.json` |
 | `RUST_IMG_SERVER_COOKIE_SECURE` | 设为 `true` 时会话 Cookie 增加 `Secure`（HTTPS 反代场景）；直接 HTTP 保持 `false` | `false` |
 | `RUST_IMG_SERVER_DB_FILE` | SQLite 元数据索引文件（放在 `/opt/work/data` 挂载内） | `data/images.db` |
 | `RUST_IMG_SERVER_THUMB_DIR` | 缩略图缓存目录（JPEG，最长边 480px） | `data/thumbnails` |
@@ -30,7 +31,7 @@
 | `RUST_IMG_SERVER_MEM_LIMIT` | Compose 内存限制 | `1g` |
 | `RUST_IMG_SERVER_CPUS` | Compose CPU 限制 | `2.0` |
 
-新管理 API `POST /api/v2/images`、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 同时支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）。旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结；`POST /upload` 为旧兼容别名，`GET /thumbnail?path=...` 以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
+新管理 API `POST /api/v2/images`、`GET /api/v2/images`、`DELETE /api/v2/images/{id}`、`GET /api/v2/images/{id}/thumbnail` 同时支持 `Authorization: Bearer <token>` 和 Web 会话 Cookie（Cookie 非安全方法需 `X-CSRF-Token`）；Bearer token 可以是静态 `UPLOAD_TOKEN`/`UPLOAD_TOKEN_FILE`，也可以是有效的可管理 API Key。API Key 管理接口 `/api/v2/api-keys*` 只接受管理员会话 Cookie 并校验 CSRF。旧管理接口 `POST /api/upload`、`GET /api/images`、`DELETE /api/images/*path`、`GET /api/thumbnail?path=...` 在迁移期保留并冻结；`POST /upload` 为旧兼容别名，`GET /thumbnail?path=...` 以 `307` 跳转到 `/api/thumbnail?path=...`。`GET /i/{id}`、`GET /i/{id}.{ext}`、`GET /uploads/*path`、`/`、`/assets/*`、`/healthz`、`/readyz` 无需鉴权。token 比较使用常量时间算法，日志和响应中不会输出 token。
 
 ### CDN 缓存分类
 
@@ -62,6 +63,7 @@
 - 默认账号 `admin`，**初始密码为空**；首次登录后必须设置新密码（8–128 个字符），设置前不能访问图片管理功能
 - 密码使用 Argon2id 哈希并保存在持久化状态文件 `data/auth.json`（容器内 `/opt/work/data/auth.json`，需挂载状态目录）
 - 登录后使用 `HttpOnly` + `SameSite=Strict` 会话 Cookie，非 GET 请求自动附带 CSRF token；可在顶栏修改密码或退出登录
+- 「API Keys」面板：创建 API Key 时可选 90 天 / 180 天 / 360 天 / 永不过期 / 自定义天数（1–3650 天），名称与过期时间列表展示，显示最近使用时间（从未使用显示「从未使用」）与状态；创建时明文只显示一次并支持复制，支持撤销/删除
 - 通过 v2 接口分页/搜索浏览图片（每页 24 张，可切换 48/96）与路径搜索防抖；卡片懒加载服务端缩略图（失败回退 `/i/{id}`），新窗口打开图片统一地址（自动重定向到带后缀 CDN 缓存 URL）
 - 复制图片的无扩展名绝对访问 URL（`/i/{id}`）
 - 拖拽或选择多张图片依次二进制上传（PNG / WebP / JPG / GIF，单张 ≤ 7 MiB）
@@ -69,7 +71,7 @@
 
 管理界面和静态资源已内嵌在二进制中，不需要额外的 Node 构建链或静态文件服务。静态页面本身公开但不包含图片数据；管理界面使用 `/api/v2/images` 系列接口（缩略图、上传、删除、分页搜索）和 `/i/{id}` 图片链接，同时保留旧 `/api/*` 接口供迁移期已有调用使用。旧 `GET /api/images` 支持 `page`、`page_size`（默认 24，最大 100）和 `q` 路径搜索，不传分页/搜索参数时仍返回全量以兼容旧调用，并返回 `id`/`url` 映射字段。删除只允许 `uploads/` 下的普通图片文件，拒绝路径穿越、目录和符号链接，并同步删除 SQLite 索引、缩略图和 WebP 缓存。租用/忘记密码时停止容器并删除状态目录中的 `auth.json` 即可重置为初始空密码。
 
-SQLite 索引默认位于 `data/images.db`，缩略图缓存位于 `data/thumbnails/`，WebP 缓存位于 `data/webp/`（均随现有 `/opt/work/data` bind mount 持久化，可用上表环境变量覆盖）；启动时对账 `uploads/`，图片原文件仍只保存在 `uploads/`。
+SQLite 索引默认位于 `data/images.db`，缩略图缓存位于 `data/thumbnails/`，WebP 缓存位于 `data/webp/`，API Key 状态位于 `data/api_keys.json`（均随现有 `/opt/work/data` bind mount 持久化，可用上表环境变量覆盖）；启动时对账 `uploads/`，图片原文件仍只保存在 `uploads/`。
 
 ## 快速开始（Docker Compose + GHCR）
 
