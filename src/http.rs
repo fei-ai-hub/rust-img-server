@@ -299,6 +299,8 @@ mod tests {
         assert!(html.contains("id=\"pagination\""));
         assert!(html.contains("id=\"confirm-dialog\""));
         assert!(html.contains("method=\"post\""));
+        assert!(!html.contains("首次登录密码为空"));
+        assert!(!html.contains("首次登录可留空"));
     }
 
     #[tokio::test]

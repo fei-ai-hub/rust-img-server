@@ -251,6 +251,8 @@ def check_static_and_health():
     html = response.body.decode("utf-8")
     expect("id=\"login-form\"" in html, "index contains login form")
     expect("id=\"password-form\"" in html, "index contains password form")
+    expect("首次登录密码为空" not in html, "login page hides initial empty-password hint")
+    expect("首次登录可留空" not in html, "password input has no first-login blank placeholder")
     expect("/assets/app.js?v=" in html, "index cache-busts app.js")
     expect("/assets/app.css?v=" in html, "index cache-busts app.css")
     expect(
