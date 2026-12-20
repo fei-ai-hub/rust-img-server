@@ -9,7 +9,7 @@
   - **`/i/*` 图片路径无需新增 EdgeOne 规则**：默认策略或现有“强制缓存 200 GET”规则下，`302` 都因非 `200/206` 不缓存，带后缀的 `200` 按 URL 缓存；WebP 通过 `302 → /i/{id}.webp` 自然走 CDN。EdgeOne 免费版可用（仅按 URL 缓存，不依赖 HTTP 请求头 Cache Key）。若站点已有忽略源站 `Cache-Control` 的强制缓存 200 规则，需把图片缓存时间设为 1 天或恢复遵循源站响应头，否则实际 TTL 由规则决定。
   - 旧 `GET /uploads/*path` 仅在迁移期保留，已降级为只返回原图字节（源站同 1 天公开缓存、无 `Vary`）。
 - **健康检查保留根路径 `/healthz`、`/readyz`**：方便 Compose / 负载均衡探活，响应 `Cache-Control: no-store`，CDN 不缓存。
-- **Web 静态资源**：`/` 与 `/assets/*` 源站 `Cache-Control: no-cache`，其中 `index.html` 引用的 CSS/JS 带版本查询参数（如 `?v=2.0.1`），升级后 URL 自动变化。
+- **Web 静态资源**：`/` 与 `/assets/*` 源站 `Cache-Control: no-cache`，其中 `index.html` 引用的 CSS/JS 带版本查询参数（如 `?v=2.1.0`），升级后 URL 自动变化。
 - **使用 CDN 时必须关闭源站侧 Nginx / OpenResty 反向代理缓存（`proxy_cache`）**：缓存只保留 CDN 一层；Nginx 仅做反向代理/转发，不缓存响应，也不额外添加或覆盖 `Cache-Control` 头。
 
 ## 接口分类
