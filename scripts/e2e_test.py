@@ -278,6 +278,7 @@ def check_static_and_health():
     expect("page_size" in js, "app.js sends pagination parameters")
     expect('id="pagination"' in html, "index contains pagination controls")
     expect('id="api-keys-panel"' in html, "index contains API keys panel")
+    expect('id="confirm-dialog"' in html, "index contains confirmation dialog")
     expect('id="api-key-create-form"' in html, "index contains API key create form")
     expect('value="90"' in html and 'value="180"' in html and 'value="360"' in html, "index contains API key preset expiry options")
     expect('value="never"' in html and 'value="custom"' in html, "index contains never/custom expiry options")
@@ -285,10 +286,15 @@ def check_static_and_health():
     expect("/api/v2/api-keys" in js, "app.js uses API key management API")
     expect("expires_in_days" in js, "app.js sends API key expiry option")
     expect("last_used_at" in js, "app.js renders API key last used time")
+    expect("![图片](" in js, "app.js builds markdown image links")
+    expect("复制 Markdown" in js, "app.js offers copy markdown action")
+    expect("showModal()" in js, "app.js opens custom confirmation dialog")
+    expect("window.confirm" not in js, "app.js avoids native browser confirm")
     expect("innerHTML" not in js, "app.js avoids innerHTML")
 
     response = client.request("GET", "/assets/app.css")
     expect_status(response, 200, "app.css")
+    expect(".confirm-dialog" in response.body.decode("utf-8"), "app.css styles confirmation dialog")
 
 
 def check_unauthenticated_api():

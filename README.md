@@ -4,7 +4,7 @@
 
 当前版本：`v2.0.1`。
 
-一个 Rust/axum 图片上传与读取服务（代码按职责拆分在 `src/` 模块中）：新上传接口 `POST /api/v2/images` 校验 API Key 或管理员会话后接收原始二进制图片并落盘；公开统一入口 `GET /i/{id}` 不带扩展名，按源图格式与 `Accept` 返回 `302` 重定向到可被 CDN 缓存的带后缀 URL（`/i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif`）；临时迁移接口 `GET /api/v2/images/resolve?path=...` 仅从 SQLite 把旧 `/uploads/*` 路径解析为新 `/i/{id}` 地址；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、上传和删除。
+一个 Rust/axum 图片上传与读取服务（代码按职责拆分在 `src/` 模块中）：新上传接口 `POST /api/v2/images` 校验 API Key 或管理员会话后接收原始二进制图片并落盘；公开统一入口 `GET /i/{id}` 不带扩展名，按源图格式与 `Accept` 返回 `302` 重定向到可被 CDN 缓存的带后缀 URL（`/i/{id}.webp`、`.png`、`.jpg`、`.jpeg`、`.gif`）；临时迁移接口 `GET /api/v2/images/resolve?path=...` 仅从 SQLite 把旧 `/uploads/*` 路径解析为新 `/i/{id}` 地址；旧 `POST /api/upload`、`POST /upload`、`GET /uploads/*path` 等在迁移期保留（旧 `/uploads` 降级为只返回原图）。内置 `/` Web 管理界面（账号密码登录、首次登录强制改密）通过 SQLite 元数据索引分页/搜索图片，卡片使用服务端懒生成缩略图，并支持复制链接、复制 Markdown 链接、上传和删除。
 
 - 接口参考：[docs/api.md](docs/api.md)
 - CDN 与接口缓存分类：[docs/cdn.md](docs/cdn.md)
@@ -64,11 +64,11 @@
 - 默认账号 `admin`，**初始密码为空**；首次登录后必须设置新密码（8–128 个字符），设置前不能访问图片管理功能
 - 密码使用 Argon2id 哈希并保存在持久化状态文件 `data/auth.json`（容器内 `/opt/work/data/auth.json`，需挂载状态目录）
 - 登录后使用 `HttpOnly` + `SameSite=Strict` 会话 Cookie，非 GET 请求自动附带 CSRF token；可在顶栏修改密码或退出登录
-- 「API Keys」面板：创建 API Key 时可选 90 天 / 180 天 / 360 天 / 永不过期 / 自定义天数（1–3650 天），名称与过期时间列表展示，显示最近使用时间（从未使用显示「从未使用」）与状态；创建时明文只显示一次并支持复制，支持撤销/删除
+- 「API Keys」面板：创建 API Key 时可选 90 天 / 180 天 / 360 天 / 永不过期 / 自定义天数（1–3650 天），名称与过期时间列表展示，显示最近使用时间（从未使用显示「从未使用」）与状态；创建时明文只显示一次并支持复制，支持撤销/删除（使用页面内弹框确认）
 - 通过 v2 接口分页/搜索浏览图片（每页 24 张，可切换 48/96）与路径搜索防抖；卡片懒加载服务端缩略图（失败回退 `/i/{id}`），新窗口打开图片统一地址（自动重定向到带后缀 CDN 缓存 URL）
-- 复制图片的无扩展名绝对访问 URL（`/i/{id}`）
+- 复制图片的无扩展名绝对访问 URL（`/i/{id}`），或复制 Markdown 图片链接（`![图片](https://<host>/i/{id})`）
 - 拖拽或选择多张图片依次二进制上传（PNG / WebP / JPG / GIF，单张 ≤ 7 MiB）
-- 删除图片（带确认提示）；Cookie 会话收到 `401` 回到登录页，收到 `403 password_change_required` 进入强制改密页
+- 删除图片（使用页面内弹框二次确认）；Cookie 会话收到 `401` 回到登录页，收到 `403 password_change_required` 进入强制改密页
 
 管理界面和静态资源已内嵌在二进制中，不需要额外的 Node 构建链或静态文件服务。静态页面本身公开但不包含图片数据；管理界面使用 `/api/v2/images` 系列接口（缩略图、上传、删除、分页搜索）和 `/i/{id}` 图片链接，同时保留旧 `/api/*` 接口供迁移期已有调用使用。旧 `GET /api/images` 支持 `page`、`page_size`（默认 24，最大 100）和 `q` 路径搜索，不传分页/搜索参数时仍返回全量以兼容旧调用，并返回 `id`/`url` 映射字段。删除只允许 `uploads/` 下的普通图片文件，拒绝路径穿越、目录和符号链接，并同步删除 SQLite 索引、缩略图和 WebP 缓存。租用/忘记密码时停止容器并删除状态目录中的 `auth.json` 即可重置为初始空密码。
 

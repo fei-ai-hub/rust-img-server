@@ -297,6 +297,7 @@ mod tests {
         assert!(html.contains("id=\"password-form\""));
         assert!(html.contains("id=\"upload-input\""));
         assert!(html.contains("id=\"pagination\""));
+        assert!(html.contains("id=\"confirm-dialog\""));
         assert!(html.contains("method=\"post\""));
     }
 
@@ -338,6 +339,9 @@ mod tests {
             let text = std::str::from_utf8(&body).unwrap();
             assert!(!text.contains("http://"), "external url in {uri}");
             assert!(!text.contains("https://"), "external url in {uri}");
+            if uri.ends_with(".css") {
+                assert!(text.contains(".confirm-dialog"));
+            }
             if uri.ends_with(".js") {
                 assert!(!text.contains("sessionStorage"));
                 assert!(text.contains("/api/session"));
@@ -347,6 +351,10 @@ mod tests {
                 assert!(text.contains("item.thumbnail_url"));
                 assert!(text.contains("/api/v2/images"));
                 assert!(text.contains("/i/"));
+                assert!(text.contains("![图片]("));
+                assert!(text.contains("复制 Markdown"));
+                assert!(text.contains("showModal()"));
+                assert!(!text.contains("window.confirm"));
                 assert!(!text.contains("base64_img"));
             }
         }

@@ -62,6 +62,11 @@
   const apiKeyCount = document.getElementById("api-key-count");
   const apiKeyEmpty = document.getElementById("api-key-empty");
   const apiKeyList = document.getElementById("api-key-list");
+  const confirmDialog = document.getElementById("confirm-dialog");
+  const confirmDialogTitle = document.getElementById("confirm-dialog-title");
+  const confirmDialogMessage = document.getElementById("confirm-dialog-message");
+  const confirmDialogOk = document.getElementById("confirm-dialog-ok");
+  const confirmDialogCancel = document.getElementById("confirm-dialog-cancel");
 
   let csrfToken = "";
   let sessionUsername = "";
@@ -367,6 +372,34 @@
     }
   }
 
+  function confirmAction({ title, message, confirmLabel = "确认", cancelLabel = "取消" }) {
+    if (!confirmDialog || typeof confirmDialog.showModal !== "function") {
+      return Promise.resolve(false);
+    }
+    confirmDialogTitle.textContent = title || "确认操作";
+    confirmDialogMessage.textContent = message || "";
+    confirmDialogOk.textContent = confirmLabel;
+    confirmDialogCancel.textContent = cancelLabel;
+    confirmDialog.returnValue = "";
+    return new Promise((resolve) => {
+      const handleClose = () => {
+        confirmDialog.removeEventListener("close", handleClose);
+        resolve(confirmDialog.returnValue === "confirm");
+      };
+      confirmDialog.addEventListener("close", handleClose);
+      confirmDialog.showModal();
+      confirmDialogCancel.focus();
+    });
+  }
+
+  if (confirmDialog) {
+    confirmDialog.addEventListener("click", (event) => {
+      if (event.target === confirmDialog) {
+        confirmDialog.close("cancel");
+      }
+    });
+  }
+
   function createImageCard(item) {
     const card = document.createElement("article");
     card.className = "image-card";
@@ -422,12 +455,28 @@
       }
     });
 
+    const copyMarkdownButton = createButton("复制 Markdown", "secondary", async () => {
+      try {
+        const absoluteUrl = new URL(originalUrl, window.location.origin).toString();
+        const markdown = `![图片](${absoluteUrl})`;
+        await copyToClipboard(markdown);
+        setStatus(`已复制 Markdown：${markdown}`);
+      } catch (error) {
+        showError(error instanceof Error ? error.message : "复制失败");
+      }
+    });
+
     const deleteButton = createButton("删除", "danger", async () => {
       if (uploadBusy) {
         showError("正在上传图片，请等待上传完成后再删除");
         return;
       }
-      if (!window.confirm(`确定删除这张图片？\n${displayPath}`)) {
+      const confirmed = await confirmAction({
+        title: "删除图片",
+        message: `确定删除这张图片？\n${displayPath}`,
+        confirmLabel: "删除",
+      });
+      if (!confirmed) {
         return;
       }
       deleteButton.disabled = true;
@@ -453,7 +502,7 @@
       }
     });
 
-    actions.append(copyButton, deleteButton);
+    actions.append(copyButton, copyMarkdownButton, deleteButton);
     body.append(path, meta, actions);
     card.append(thumbLink, body);
     return card;
@@ -517,7 +566,12 @@
       actions.className = "key-actions";
       if (item.status !== "revoked") {
         const revokeButton = createButton("撤销", "secondary", async () => {
-          if (!window.confirm(`确定撤销 API Key「${item.name}」？撤销后使用该 Key 的请求会立即失败。`)) {
+          const confirmed = await confirmAction({
+            title: "撤销 API Key",
+            message: `确定撤销 API Key「${item.name}」？撤销后使用该 Key 的请求会立即失败。`,
+            confirmLabel: "撤销",
+          });
+          if (!confirmed) {
             return;
           }
           revokeButton.disabled = true;
@@ -543,7 +597,12 @@
         actions.appendChild(revokeButton);
       }
       const deleteButton = createButton("删除", "danger", async () => {
-        if (!window.confirm(`确定永久删除 API Key「${item.name}」？`)) {
+        const confirmed = await confirmAction({
+          title: "删除 API Key",
+          message: `确定永久删除 API Key「${item.name}」？`,
+          confirmLabel: "删除",
+        });
+        if (!confirmed) {
           return;
         }
         deleteButton.disabled = true;

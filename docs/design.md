@@ -97,7 +97,8 @@ API 路由统一通过 `api_router()` 嵌套在 `/api` 下，并由 `MapResponse
 
 - 静态页面位于 `web/index.html`、`web/app.css`、`web/app.js`，通过 `include_str!` 编进二进制。静态响应统一带 `nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-cache` 和严格 CSP（只允许同源脚本/样式，图片允许同源及 data/blob）；`index.html` 引用带 `?v=<version>` 的 CSS/JS 以绕过 CDN 旧资源缓存。
 - 页面首次打开显示账号密码登录表单（默认账号 `admin`、初始密码为空）；登录成功后服务端下发 `HttpOnly` + `SameSite=Strict` 会话 Cookie，非安全请求由前端附带 `X-CSRF-Token`。未完成首次改密的会话只能进入强制改密界面，服务端对业务接口返回 `403 password_change_required`；前端收到 `401` 回到登录面板。前端只用 `textContent`/DOM API 渲染路径，不把服务端字符串拼进 `innerHTML`，也不使用外部 CDN、字体或内联脚本/样式。
-- 管理界面使用 v2 接口：`GET /api/v2/images?page=&page_size=&q=` 分页/搜索（默认每页 24，可选 48/96），搜索 250ms 防抖并重置第一页，分页按钮在首页/末页禁用；`POST /api/v2/images` 直接发送二进制 `File`（不再 base64）；`DELETE /api/v2/images/{id}`；`GET /api/v2/images/{id}/thumbnail`。卡片 `<img>` 懒加载 `thumbnail_url`，失败回退 `/i/{id}`；链接与复制链接统一使用 `/i/{id}`（访问时由服务端 `302` 到带后缀缓存 URL）。
+- 管理界面使用 v2 接口：`GET /api/v2/images?page=&page_size=&q=` 分页/搜索（默认每页 24，可选 48/96），搜索 250ms 防抖并重置第一页，分页按钮在首页/末页禁用；`POST /api/v2/images` 直接发送二进制 `File`（不再 base64）；`DELETE /api/v2/images/{id}`；`GET /api/v2/images/{id}/thumbnail`。卡片 `<img>` 懒加载 `thumbnail_url`，失败回退 `/i/{id}`；链接与「复制链接」统一使用 `/i/{id}`（访问时由服务端 `302` 到带后缀缓存 URL），旁边「复制 Markdown」复制 `![图片](<绝对 /i/{id} URL>)`。
+- 图片删除、API Key 撤销与删除均使用页面内 `<dialog>` 弹框确认（默认聚焦取消按钮，支持 Esc 或点击遮罩取消，不使用浏览器原生 `confirm`），确认后才发送对应 `DELETE`/撤销请求。
 - `sanitize_upload_path` 用于校验相对路径：拒绝包含 `..`、NUL、空路径、绝对路径以及 `CurDir`/`ParentDir`/`RootDir`/`Prefix` 组件；路由层只剥离 axum 通配符自带的一个前导 `/` 后再校验。SQLite 对账、缩略图路由和删除也复用同一校验。
 - 删除操作逐级用 `symlink_metadata` 校验 `uploads/` 下所有祖先目录必须是真实目录（拒绝符号链接/目录/非图片），最终目标必须是普通图片文件；删除后循环清理空父目录但绝不删除 `uploads/` 根目录。
 
